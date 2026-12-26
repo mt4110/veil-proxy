@@ -351,6 +351,7 @@ async fn run_c05(work_dir: &Path) -> Result<C05Report> {
             require_json: true,
             enable_stealth_and_budget: true,
             workload_id: "agent-c05".to_string(),
+            ..Default::default()
         },
         scanner,
         broker,
@@ -420,6 +421,7 @@ async fn run_c06(work_dir: &Path) -> Result<C06Report> {
             require_json: true,
             enable_stealth_and_budget: false,
             workload_id: "agent-c06".to_string(),
+            ..Default::default()
         },
         scanner.clone(),
         CredentialBroker::new(),
@@ -480,6 +482,7 @@ async fn run_c06(work_dir: &Path) -> Result<C06Report> {
             require_json: true,
             enable_stealth_and_budget: true,
             workload_id: "agent-c06".to_string(),
+            ..Default::default()
         },
         scanner,
         CredentialBroker::new(),
@@ -615,6 +618,7 @@ async fn run_c07(work_dir: &Path) -> Result<C07Report> {
                 require_json: true,
                 enable_stealth_and_budget: true,
                 workload_id: format!("agent-c07-{idx}"),
+                ..Default::default()
             },
             scanner.clone(),
             CredentialBroker::new(),
@@ -681,6 +685,7 @@ async fn run_c07(work_dir: &Path) -> Result<C07Report> {
             require_json: true,
             enable_stealth_and_budget: true,
             workload_id: "agent-c07-lim".to_string(),
+            ..Default::default()
         },
         scanner,
         CredentialBroker::new(),
@@ -755,6 +760,7 @@ async fn run_c08(work_dir: &Path, http_n: usize) -> Result<C08Report> {
             require_json: true,
             enable_stealth_and_budget: false,
             workload_id: "agent-c08".to_string(),
+            ..Default::default()
         },
         scanner,
         CredentialBroker::new(),

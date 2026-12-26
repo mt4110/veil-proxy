@@ -1,33 +1,90 @@
-//! Resident HTTP/1.1 fail-closed DLP gateway (`hyper 1` + `tokio`).
+//! Resident HTTP/1.1 & HTTPS (`rustls`) fail-closed DLP / MCP / SSE gateway (`hyper 1` + `tokio`).
 //!
-//! Enforces strict full-body inspection before any byte is forwarded upstream:
-//! 1. Loopback-only bind + local bearer auth + fixed configured upstream (no SSRF/redirect).
+//! Enforces strict **Inspect-Before-Forward (`INV-7.1`)** before any byte leaves the host:
+//! 1. Loopback-only bind + optional local bearer auth + fixed configured upstream (no SSRF / no redirects).
 //! 2. Canary / Credential Broker handle exfiltration check.
-//! 3. Cross-session SHA-256 provenance (taint) check.
-//! 4. In-process `veil-core` fail-closed DLP scan (`CompleteNoFinding` required).
-//! 5. Stealth split reconstruction + recursive decoding + sliding window check.
-//! 6. Two-tier persistent exfiltration budget check (burst + cross-session permanent).
+//! 3. In-process `veil-core` fail-closed DLP scan (`CompleteNoFinding` required).
+//! 4. MCP JSON-RPC 2.0 `tools/call` gate (ContextLeak, Destructive SQL, tool allowlist).
+//! 5. Cross-session SHA-256 provenance (taint) check.
+//! 6. Stealth split reconstruction + recursive decoding + sliding window + persistent budget check.
 //! 7. Authorized-only Credential Brokering header injection just before upstream send.
-//! 8. Signed Anti-ESR I/O hash chain append on every decision (allow or deny).
+//! 8. Upstream HTTP (loopback) or HTTPS (`tokio-rustls` + `rustls` with strict SNI & CA verification).
+//! 9. Upstream response inspection: redirect rejection, MCP `tools/list` SHA-256 Rug-Pull pinning
+//!    & Tool-Poisoning inspection, response DLP/canary check, and incremental **SSE streaming**
+//!    with sliding-window fail-closed abort.
+//! 10. Signed Anti-ESR Ed25519 I/O hash chain append on every decision (allow or deny).
 
 use crate::anchor::{AntiEsrChain, DecisionKind};
 use crate::broker::CredentialBroker;
-use crate::persistence::{now_epoch_ms, sha256_hex, PersistentStateStore};
+use crate::mcp::McpGate;
+use crate::persistence::{now_epoch_ms, sha256_hex, BudgetSnapshot, PersistentStateStore};
 use crate::scanner::{ScanOutcome, ScannerEngine};
 use crate::stealth::analyze_stealth;
 use anyhow::{anyhow, Result};
-use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::server::conn::http1;
+use hyper::body::{Body, Bytes, Frame, Incoming};
+use hyper::client::conn::http1 as client_http1;
+use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use std::io::Cursor;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio_rustls::TlsConnector;
+
+/// Streaming or buffered response body served by `veil-proxy`.
+pub enum GatewayBody {
+    Full(Full<Bytes>),
+    Stream(mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>),
+}
+
+impl Body for GatewayBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match &mut *self {
+            GatewayBody::Full(inner) => Pin::new(inner)
+                .poll_frame(cx)
+                .map(|opt| opt.map(|res| res.map_err(|never| match never {}))),
+            GatewayBody::Stream(rx) => rx.poll_recv(cx),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UpstreamTlsConfig {
+    /// Optional custom CA PEM bundle (used for local/closed-loop private CA verification).
+    /// When `None`, `webpki-roots` is used.
+    pub custom_ca_pem: Option<Vec<u8>>,
+    /// Reject `3xx` redirect responses fail-closed instead of following or passing redirects.
+    pub reject_redirects: bool,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+}
+
+impl Default for UpstreamTlsConfig {
+    fn default() -> Self {
+        Self {
+            custom_ca_pem: None,
+            reject_redirects: true,
+            connect_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(30),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct GatewayConfig {
@@ -38,6 +95,24 @@ pub struct GatewayConfig {
     pub require_json: bool,
     pub enable_stealth_and_budget: bool,
     pub workload_id: String,
+    pub inspect_responses: bool,
+    pub tls: UpstreamTlsConfig,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            upstream_base_url: "http://127.0.0.1:19000".to_string(),
+            upstream_id: "http://127.0.0.1:19000".to_string(),
+            local_auth_token: None,
+            require_json: true,
+            enable_stealth_and_budget: true,
+            workload_id: "default-workload".to_string(),
+            inspect_responses: false,
+            tls: UpstreamTlsConfig::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,7 +129,9 @@ pub struct GatewayState {
     pub broker: CredentialBroker,
     pub store: Mutex<PersistentStateStore>,
     pub chain: Mutex<AntiEsrChain>,
-    pub client: Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,
+    pub mcp_gate: Option<Arc<McpGate>>,
+    tls_connector: Option<TlsConnector>,
+    upstream_pool: Mutex<Vec<client_http1::SendRequest<Full<Bytes>>>>,
 }
 
 impl GatewayState {
@@ -65,16 +142,81 @@ impl GatewayState {
         store: PersistentStateStore,
         chain: AntiEsrChain,
     ) -> Arc<Self> {
-        let client = Client::builder(TokioExecutor::new()).build_http();
-        Arc::new(Self {
+        Self::with_mcp_gate(config, scanner, broker, store, chain, None)
+            .expect("gateway TLS initialization")
+    }
+
+    pub fn with_mcp_gate(
+        config: GatewayConfig,
+        scanner: ScannerEngine,
+        broker: CredentialBroker,
+        store: PersistentStateStore,
+        chain: AntiEsrChain,
+        mcp_gate: Option<Arc<McpGate>>,
+    ) -> Result<Arc<Self>> {
+        let tls_connector = if config.upstream_base_url.starts_with("https://") {
+            Some(build_tls_connector(config.tls.custom_ca_pem.as_deref())?)
+        } else {
+            None
+        };
+
+        Ok(Arc::new(Self {
             config,
             scanner,
             broker,
             store: Mutex::new(store),
             chain: Mutex::new(chain),
-            client,
-        })
+            mcp_gate,
+            tls_connector,
+            upstream_pool: Mutex::new(Vec::new()),
+        }))
     }
+
+    fn take_pooled_sender(&self) -> Option<client_http1::SendRequest<Full<Bytes>>> {
+        let mut pool = self.upstream_pool.lock().ok()?;
+        while let Some(sender) = pool.pop() {
+            if !sender.is_closed() {
+                return Some(sender);
+            }
+        }
+        None
+    }
+
+    fn return_pooled_sender(&self, sender: client_http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        if let Ok(mut pool) = self.upstream_pool.lock() {
+            if pool.len() < 16 {
+                pool.push(sender);
+            }
+        }
+    }
+}
+
+pub fn build_tls_connector(custom_ca_pem: Option<&[u8]>) -> Result<TlsConnector> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    if let Some(pem_bytes) = custom_ca_pem {
+        let mut reader = Cursor::new(pem_bytes);
+        let certs =
+            rustls_pemfile::certs(&mut reader).collect::<std::result::Result<Vec<_>, _>>()?;
+        if certs.is_empty() {
+            return Err(anyhow!("custom_ca_pem contains zero valid certificates"));
+        }
+        for cert in certs {
+            roots.add(cert)?;
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+
+    let tls_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(tls_cfg)))
 }
 
 pub struct RunningGateway {
@@ -93,7 +235,7 @@ impl RunningGateway {
     }
 }
 
-/// Spawn the resident loopback-only HTTP/1.1 gateway.
+/// Spawn the resident loopback-only HTTP/1.1 gateway (with HTTP or HTTPS upstream).
 pub async fn spawn_gateway(state: Arc<GatewayState>) -> Result<RunningGateway> {
     if !state.config.listen_addr.ip().is_loopback() {
         return Err(anyhow!(
@@ -120,7 +262,7 @@ pub async fn spawn_gateway(state: Arc<GatewayState>) -> Result<RunningGateway> {
                     let st = state_clone.clone();
                     tokio::spawn(async move {
                         let svc = service_fn(move |req| handle_request(st.clone(), req));
-                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        let _ = server_http1::Builder::new().serve_connection(io, svc).await;
                     });
                 }
             }
@@ -138,7 +280,7 @@ pub async fn spawn_gateway(state: Arc<GatewayState>) -> Result<RunningGateway> {
 async fn handle_request(
     state: Arc<GatewayState>,
     req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, hyper::Error> {
+) -> Result<Response<GatewayBody>, hyper::Error> {
     // Health endpoint
     if req.method() == Method::GET && req.uri().path() == "/healthz" {
         return Ok(json_response(
@@ -174,6 +316,11 @@ async fn handle_request(
         .get("x-veil-cred-handle")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let accept_header = req
+        .headers()
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let synthetic_clock_ms = req
         .headers()
         .get("x-veil-sim-time-ms")
@@ -181,7 +328,7 @@ async fn handle_request(
         .and_then(|s| s.parse::<u64>().ok());
     let now_ms = synthetic_clock_ms.unwrap_or_else(now_epoch_ms);
 
-    // Collect full body with strict upper bound BEFORE any inspection or forwarding
+    // Collect full body with strict upper bound BEFORE opening any upstream connection (Inspect-Before-Forward)
     let max_bytes = state.scanner.max_body_bytes();
     let mut body_stream = req.into_body();
     let mut raw_body = Vec::new();
@@ -264,6 +411,20 @@ async fn handle_request(
                 DecisionKind::DenyFailClosed,
                 StatusCode::BAD_REQUEST,
                 format!("scan_error:{reason}"),
+                now_ms,
+            ));
+        }
+    }
+
+    // 3b. MCP JSON-RPC 2.0 request gate (`tools/call` ContextLeak / Destructive SQL / allowlist)
+    if let Some(mcp) = &state.mcp_gate {
+        if let Err(violation) = mcp.inspect_request(&raw_body, &state.scanner) {
+            return Ok(record_and_deny(
+                &state,
+                req_hash,
+                violation.decision_kind(),
+                StatusCode::FORBIDDEN,
+                violation.reason_string(),
                 now_ms,
             ));
         }
@@ -366,74 +527,443 @@ async fn handle_request(
         store.snapshot(&state.config.workload_id, &state.config.upstream_id, now_ms)
     };
 
-    // 6. All checks passed (`CompleteNoFinding`): build fixed-upstream request & inject brokered creds
-    let target_url = format!("{}{}", state.config.upstream_base_url, path_and_query);
-    let mut up_builder = Request::builder()
-        .method(method)
-        .uri(&target_url)
-        .header("content-type", "application/json")
-        .header("x-veil-proxy-checked", "complete_no_finding")
-        .header("x-veil-request-sha256", &req_hash);
-
-    for (hname, hval) in state
+    // 6. All request checks passed (`CompleteNoFinding`): ONLY NOW connect to fixed upstream
+    let injected_headers = state
         .broker
-        .inject_headers_for_upstream(&state.config.upstream_id, requested_handle.as_deref())
-    {
-        if let Ok(val) = HeaderValue::from_str(hval.as_str()) {
-            up_builder = up_builder.header(hname, val);
-        }
-    }
+        .inject_headers_for_upstream(&state.config.upstream_id, requested_handle.as_deref());
 
-    let up_req = match up_builder.body(Full::new(Bytes::from(raw_body))) {
+    let (up_resp, pooled_sender) = match forward_to_fixed_upstream(
+        &state,
+        method,
+        &path_and_query,
+        accept_header.as_deref(),
+        &req_hash,
+        raw_body,
+        injected_headers,
+    )
+    .await
+    {
         Ok(r) => r,
-        Err(_) => {
-            return Ok(record_and_deny(
+        Err(reason) => {
+            return Ok(record_and_deny_with_snapshot(
                 &state,
                 req_hash,
                 DecisionKind::DenyFailClosed,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "upstream_request_build_failed".to_string(),
-                now_ms,
+                StatusCode::BAD_GATEWAY,
+                reason,
+                budget_snapshot,
             ));
         }
     };
 
-    match state.client.request(up_req).await {
-        Ok(up_resp) => {
-            let status = up_resp.status();
-            let resp_bytes = up_resp
-                .into_body()
-                .collect()
-                .await
-                .map(|c| c.to_bytes())
-                .unwrap_or_default();
-            let resp_hash = sha256_hex(&resp_bytes);
+    let status = up_resp.status();
 
-            let seq = {
-                let mut chain = state.chain.lock().unwrap();
-                chain
-                    .append(req_hash, resp_hash, DecisionKind::Allow, budget_snapshot)
-                    .seq
-            };
-
-            let mut resp = Response::new(Full::new(resp_bytes));
-            *resp.status_mut() = status;
-            resp.headers_mut()
-                .insert("x-veil-decision", HeaderValue::from_static("allow"));
-            if let Ok(hv) = HeaderValue::from_str(&seq.to_string()) {
-                resp.headers_mut().insert("x-veil-chain-seq", hv);
-            }
-            Ok(resp)
-        }
-        Err(_) => Ok(record_and_deny(
+    // 7. Reject upstream 3xx redirects fail-closed (never follow)
+    if state.config.tls.reject_redirects && status.is_redirection() {
+        return Ok(record_and_deny_with_snapshot(
             &state,
             req_hash,
             DecisionKind::DenyFailClosed,
             StatusCode::BAD_GATEWAY,
-            "upstream_unreachable".to_string(),
-            now_ms,
-        )),
+            format!("upstream_redirect_rejected:{}", status.as_u16()),
+            budget_snapshot,
+        ));
     }
+
+    let content_type = up_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+
+    // 8. True SSE streaming pass-through (`text/event-stream`) with fail-closed chunk inspection
+    //    (intentionally drops pooled_sender on finish/abort so aborted streams never reuse sockets)
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("text/event-stream")
+    {
+        drop(pooled_sender);
+        return Ok(stream_sse_response(
+            state,
+            status,
+            content_type,
+            req_hash,
+            budget_snapshot,
+            up_resp.into_body(),
+        ));
+    }
+
+    // 9. Standard buffered response: enforce upper bound & run MCP/DLP response inspection
+    let mut up_body_stream = up_resp.into_body();
+    let mut resp_buf = Vec::new();
+    while let Some(frame_res) = up_body_stream.frame().await {
+        let Ok(frame) = frame_res else {
+            return Ok(record_and_deny_with_snapshot(
+                &state,
+                req_hash,
+                DecisionKind::DenyFailClosed,
+                StatusCode::BAD_GATEWAY,
+                "upstream_response_read_error".to_string(),
+                budget_snapshot,
+            ));
+        };
+        if let Some(chunk) = frame.data_ref() {
+            if resp_buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Ok(record_and_deny_with_snapshot(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyFailClosed,
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream_response_exceeds_limit:{max_bytes}"),
+                    budget_snapshot,
+                ));
+            }
+            resp_buf.extend_from_slice(chunk);
+        }
+    }
+    state.return_pooled_sender(pooled_sender);
+
+    // 9a. MCP response gate (tools/list SHA-256 Rug-Pull pinning + Tool Poisoning + response DLP)
+    if let Some(mcp) = &state.mcp_gate {
+        if let Err(violation) = mcp.inspect_response(
+            &state.config.upstream_id,
+            &resp_buf,
+            &state.scanner,
+            &state.broker,
+        ) {
+            return Ok(record_and_deny_with_snapshot(
+                &state,
+                req_hash,
+                violation.decision_kind(),
+                StatusCode::FORBIDDEN,
+                violation.reason_string(),
+                budget_snapshot,
+            ));
+        }
+    } else if state.config.inspect_responses {
+        let text = String::from_utf8_lossy(&resp_buf);
+        if let Some(breach) = state.broker.detect_breach(&text) {
+            return Ok(record_and_deny_with_snapshot(
+                &state,
+                req_hash,
+                DecisionKind::DenyDecoy,
+                StatusCode::FORBIDDEN,
+                format!(
+                    "response_canary:{}:{}:{}",
+                    breach.kind, breach.identifier, breach.match_encoding
+                ),
+                budget_snapshot,
+            ));
+        }
+        match state.scanner.scan_raw_bytes(&resp_buf, "upstream_response") {
+            ScanOutcome::CompleteNoFinding => {}
+            ScanOutcome::CompleteWithFindings { findings } => {
+                let ids: Vec<String> = findings.into_iter().map(|f| f.rule_id).collect();
+                return Ok(record_and_deny_with_snapshot(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyResponseDlp,
+                    StatusCode::FORBIDDEN,
+                    format!("response_dlp_findings:{}", ids.join(",")),
+                    budget_snapshot,
+                ));
+            }
+            ScanOutcome::Incomplete { reason } | ScanOutcome::Error { reason } => {
+                return Ok(record_and_deny_with_snapshot(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyFailClosed,
+                    StatusCode::BAD_GATEWAY,
+                    format!("response_scan_failed:{reason}"),
+                    budget_snapshot,
+                ));
+            }
+        }
+    }
+
+    let resp_hash = sha256_hex(&resp_buf);
+    let seq = {
+        let mut chain = state.chain.lock().unwrap();
+        chain
+            .append(req_hash, resp_hash, DecisionKind::Allow, budget_snapshot)
+            .seq
+    };
+
+    let mut resp = Response::new(GatewayBody::Full(Full::new(Bytes::from(resp_buf))));
+    *resp.status_mut() = status;
+    if let Ok(ct) = HeaderValue::from_str(&content_type) {
+        resp.headers_mut().insert("content-type", ct);
+    }
+    resp.headers_mut()
+        .insert("x-veil-decision", HeaderValue::from_static("allow"));
+    if let Ok(hv) = HeaderValue::from_str(&seq.to_string()) {
+        resp.headers_mut().insert("x-veil-chain-seq", hv);
+    }
+    Ok(resp)
+}
+
+/// Forward a fully-inspected request to the fixed upstream via pooled HTTP/1.1 or HTTPS (`rustls`).
+async fn forward_to_fixed_upstream(
+    state: &GatewayState,
+    method: Method,
+    path_and_query: &str,
+    accept_header: Option<&str>,
+    req_hash: &str,
+    raw_body: Vec<u8>,
+    injected_headers: Vec<(String, zeroize::Zeroizing<String>)>,
+) -> std::result::Result<(Response<Incoming>, client_http1::SendRequest<Full<Bytes>>), String> {
+    let base_uri: Uri = state
+        .config
+        .upstream_base_url
+        .parse()
+        .map_err(|_| "invalid_upstream_uri".to_string())?;
+    let scheme = base_uri.scheme_str().unwrap_or("http");
+    let host = base_uri
+        .host()
+        .ok_or_else(|| "upstream_missing_host".to_string())?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = base_uri.port_u16().unwrap_or(default_port);
+    let host_header = if base_uri.port_u16().is_some() {
+        format!("{host}:{port}")
+    } else {
+        host.to_string()
+    };
+
+    let mut up_builder = Request::builder()
+        .method(method)
+        .uri(path_and_query)
+        .header("host", host_header)
+        .header("content-type", "application/json")
+        .header("x-veil-proxy-checked", "complete_no_finding")
+        .header("x-veil-request-sha256", req_hash);
+    if let Some(acc) = accept_header {
+        if let Ok(v) = HeaderValue::from_str(acc) {
+            up_builder = up_builder.header("accept", v);
+        }
+    }
+    for (hname, hval) in injected_headers {
+        if let Ok(val) = HeaderValue::from_str(hval.as_str()) {
+            up_builder = up_builder.header(hname, val);
+        }
+    }
+    let up_req = up_builder
+        .body(Full::new(Bytes::from(raw_body)))
+        .map_err(|_| "upstream_request_build_failed".to_string())?;
+
+    // Try reusing a live pooled HTTP/HTTPS keep-alive sender for this fixed upstream first.
+    let mut sender = None;
+    while let Some(mut candidate) = state.take_pooled_sender() {
+        if candidate.ready().await.is_ok() {
+            sender = Some(candidate);
+            break;
+        }
+    }
+
+    let mut sender = match sender {
+        Some(s) => s,
+        None => open_fresh_upstream_sender(state, scheme, host, port).await?,
+    };
+
+    let resp = tokio::time::timeout(
+        state.config.tls.request_timeout,
+        sender.send_request(up_req),
+    )
+    .await
+    .map_err(|_| "upstream_request_timeout".to_string())?
+    .map_err(|_| "upstream_request_failed".to_string())?;
+
+    Ok((resp, sender))
+}
+
+async fn open_fresh_upstream_sender(
+    state: &GatewayState,
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> std::result::Result<client_http1::SendRequest<Full<Bytes>>, String> {
+    let tcp = tokio::time::timeout(
+        state.config.tls.connect_timeout,
+        TcpStream::connect((host, port)),
+    )
+    .await
+    .map_err(|_| "upstream_connect_timeout".to_string())?
+    .map_err(|_| "upstream_unreachable".to_string())?;
+    let _ = tcp.set_nodelay(true);
+
+    if scheme == "https" {
+        let connector = state
+            .tls_connector
+            .as_ref()
+            .ok_or_else(|| "tls_connector_not_configured".to_string())?;
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|_| "invalid_tls_server_name".to_string())?;
+        let tls_stream = tokio::time::timeout(
+            state.config.tls.connect_timeout,
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| "upstream_tls_handshake_timeout".to_string())?
+        .map_err(|e| format!("upstream_tls_handshake_failed:{e}"))?;
+
+        let (sender, conn) = client_http1::handshake(TokioIo::new(tls_stream))
+            .await
+            .map_err(|_| "upstream_http1_handshake_failed".to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    } else {
+        let (sender, conn) = client_http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|_| "upstream_http1_handshake_failed".to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+}
+
+/// Stream `text/event-stream` incrementally while scanning every chunk + 512 B sliding overlap
+/// window for secrets, canary tokens, and SSE-wrapped MCP JSON-RPC payloads.
+fn stream_sse_response(
+    state: Arc<GatewayState>,
+    status: StatusCode,
+    content_type: String,
+    req_hash: String,
+    budget_snapshot: BudgetSnapshot,
+    mut upstream_body: Incoming,
+) -> Response<GatewayBody> {
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
+
+    tokio::spawn(async move {
+        let mut overlap = String::new();
+        let mut total_bytes: usize = 0;
+        let max_stream_bytes = state.scanner.max_body_bytes().saturating_mul(8);
+        let mut stream_hash_buf = Vec::new();
+        let mut final_decision = DecisionKind::Allow;
+
+        while let Some(frame_res) = upstream_body.frame().await {
+            let Ok(frame) = frame_res else {
+                final_decision = DecisionKind::DenyFailClosed;
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "upstream_sse_read_error",
+                    )))
+                    .await;
+                break;
+            };
+            let Some(chunk) = frame.data_ref() else {
+                continue;
+            };
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > max_stream_bytes {
+                final_decision = DecisionKind::DenyFailClosed;
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "sse_stream_size_exceeded",
+                    )))
+                    .await;
+                break;
+            }
+
+            let chunk_text = String::from_utf8_lossy(chunk);
+            let combined = format!("{overlap}{chunk_text}");
+
+            // 1. Canary / broker breach check across chunk boundary
+            if state.broker.detect_breach(&combined).is_some() {
+                final_decision = DecisionKind::DenyDecoy;
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "sse_canary_breach_aborted",
+                    )))
+                    .await;
+                break;
+            }
+
+            // 2. Fail-closed `veil-core` DLP check across chunk boundary
+            if !state
+                .scanner
+                .scan_raw_bytes(combined.as_bytes(), "sse_chunk")
+                .is_clean()
+            {
+                final_decision = DecisionKind::DenyResponseDlp;
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "sse_dlp_violation_aborted",
+                    )))
+                    .await;
+                break;
+            }
+
+            // 3. Optional MCP JSON-RPC check on `data: {...}` SSE lines
+            if let Some(mcp) = &state.mcp_gate {
+                let mut mcp_violated = None;
+                for line in chunk_text.lines() {
+                    if let Some(json_part) = line.strip_prefix("data:") {
+                        let trimmed = json_part.trim();
+                        if trimmed.starts_with('{') {
+                            if let Err(v) = mcp.inspect_response(
+                                &state.config.upstream_id,
+                                trimmed.as_bytes(),
+                                &state.scanner,
+                                &state.broker,
+                            ) {
+                                mcp_violated = Some(v.decision_kind());
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(kind) = mcp_violated {
+                    final_decision = kind;
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "sse_mcp_violation_aborted",
+                        )))
+                        .await;
+                    break;
+                }
+            }
+
+            // Update 512-byte sliding overlap tail (UTF-8 char boundary safe)
+            if combined.len() > 512 {
+                let mut start = combined.len() - 512;
+                while !combined.is_char_boundary(start) {
+                    start += 1;
+                }
+                overlap = combined[start..].to_string();
+            } else {
+                overlap = combined;
+            }
+
+            stream_hash_buf.extend_from_slice(chunk);
+            if tx.send(Ok(Frame::data(chunk.clone()))).await.is_err() {
+                break;
+            }
+        }
+
+        let resp_hash = sha256_hex(&stream_hash_buf);
+        if let Ok(mut chain) = state.chain.lock() {
+            chain.append(req_hash, resp_hash, final_decision, budget_snapshot);
+        }
+    });
+
+    let mut resp = Response::new(GatewayBody::Stream(rx));
+    *resp.status_mut() = status;
+    if let Ok(ct) = HeaderValue::from_str(&content_type) {
+        resp.headers_mut().insert("content-type", ct);
+    }
+    resp.headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-cache"));
+    resp.headers_mut()
+        .insert("x-veil-decision", HeaderValue::from_static("allow_stream"));
+    resp
 }
 
 fn record_and_deny(
@@ -443,7 +973,7 @@ fn record_and_deny(
     status: StatusCode,
     reason: String,
     now_ms: u64,
-) -> Response<Full<Bytes>> {
+) -> Response<GatewayBody> {
     let snap = state
         .store
         .lock()
@@ -458,8 +988,8 @@ fn record_and_deny_with_snapshot(
     decision: DecisionKind,
     status: StatusCode,
     reason: String,
-    snap: crate::persistence::BudgetSnapshot,
-) -> Response<Full<Bytes>> {
+    snap: BudgetSnapshot,
+) -> Response<GatewayBody> {
     let err_body_prelim = serde_json::to_string(&DecisionErrorBody {
         blocked: true,
         decision,
@@ -493,8 +1023,8 @@ fn record_and_deny_with_snapshot(
     resp
 }
 
-fn json_response(status: StatusCode, body: String, decision_hdr: &str) -> Response<Full<Bytes>> {
-    let mut resp = Response::new(Full::new(Bytes::from(body)));
+fn json_response(status: StatusCode, body: String, decision_hdr: &str) -> Response<GatewayBody> {
+    let mut resp = Response::new(GatewayBody::Full(Full::new(Bytes::from(body))));
     *resp.status_mut() = status;
     resp.headers_mut()
         .insert("content-type", HeaderValue::from_static("application/json"));
@@ -556,7 +1086,7 @@ impl IndependentHttpSink {
                                     Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(br#"{"ok":true}"#))))
                                 }
                             });
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                            let _ = server_http1::Builder::new().serve_connection(io, svc).await;
                         });
                     }
                 }

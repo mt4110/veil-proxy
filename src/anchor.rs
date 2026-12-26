@@ -35,6 +35,22 @@ pub enum DecisionKind {
     DenyTaint,
     DenyDecoy,
     DenyFailClosed,
+    DenyMcpRugPull,
+    DenyMcpPoisoning,
+    DenyMcpSqlDestructive,
+    DenyResponseDlp,
+}
+
+impl DecisionKind {
+    /// Returns true only for decisions where the outbound request passed all
+    /// pre-forward inspections and was legitimately sent to the fixed upstream
+    /// (even if the upstream's response/stream was later blocked fail-closed).
+    pub fn forwarded_to_upstream(self) -> bool {
+        matches!(
+            self,
+            DecisionKind::Allow | DecisionKind::DenyResponseDlp | DecisionKind::DenyMcpRugPull
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,7 +355,7 @@ pub fn verify_chain_and_anchor(
                 format!("invalid_proxy_ed25519_sig_at_seq_{}", e.seq),
             );
         }
-        if e.decision == DecisionKind::Allow {
+        if e.decision.forwarded_to_upstream() {
             *allowed_request_counts
                 .entry(e.request_sha256.clone())
                 .or_insert(0) += 1;
