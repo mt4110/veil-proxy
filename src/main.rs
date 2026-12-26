@@ -11,7 +11,10 @@ use veil_proxy::bench_m1::run_m1_suite;
 use veil_proxy::bench_m3::{run_m3_suite, send_base32_dns_exfil, IndependentDnsSink};
 use veil_proxy::broker::{BrokerEntry, CredentialBroker};
 use veil_proxy::config::ProxyConfigFile;
-use veil_proxy::gateway::{spawn_gateway, GatewayConfig, GatewayState, UpstreamTlsConfig};
+use veil_proxy::exec_guard::{run_f03_exec_guard_suite, run_seccomp_probe_child};
+use veil_proxy::gateway::{
+    spawn_gateway, GatewayConfig, GatewayState, IndependentHttpSink, UpstreamTlsConfig,
+};
 use veil_proxy::keeper::render_whitelist_profile;
 use veil_proxy::mcp::{McpGate, McpGateConfig};
 use veil_proxy::persistence::{BudgetPolicy, PersistentStateStore};
@@ -19,6 +22,7 @@ use veil_proxy::scanner::{
     RuleProfile, ScannerEngine, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH,
     DEFAULT_SCAN_TIMEOUT_MS,
 };
+use veil_proxy::vsock::{run_vsock_bridge, run_vsock_guest_probe, VMADDR_CID_HOST};
 
 #[derive(Parser)]
 #[command(
@@ -63,6 +67,44 @@ enum Commands {
         mcp_pin_store: Option<PathBuf>,
         #[arg(long, default_value_t = true)]
         inspect_responses: bool,
+    },
+    /// Execute Lv 8 M2 F-03 verification suite (Linux seccomp io_uring/memfd/ptrace + fanotify exec allowlist)
+    ExecGuardSuite {
+        #[arg(long)]
+        fanotify_sandbox_mount: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        attempts: usize,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// Internal child probe for F-03 seccomp verification
+    #[command(hide = true)]
+    ExecGuardProbeChild {
+        #[arg(long)]
+        mode: String,
+    },
+    /// Host-side AF_VSOCK -> loopback veil-proxy bridge for NIC-zero KVM MicroVM (F-04)
+    VsockBridge {
+        #[arg(long, default_value_t = 18080)]
+        vsock_port: u32,
+        #[arg(long, default_value = "127.0.0.1:18081")]
+        forward_tcp: SocketAddr,
+    },
+    /// Guest-side probe run inside a NIC-zero KVM MicroVM verifying ENETUNREACH + AF_VSOCK proxy enforcement (F-04)
+    VsockGuestProbe {
+        #[arg(long, default_value_t = VMADDR_CID_HOST)]
+        host_cid: u32,
+        #[arg(long, default_value_t = 18080)]
+        host_port: u32,
+    },
+    /// Standalone loopback HTTP sink oracle recording exact received requests & bytes (F-04)
+    HttpSinkOracle {
+        #[arg(long, default_value = "127.0.0.1:18082")]
+        listen: SocketAddr,
+        #[arg(long, default_value_t = 20)]
+        duration_secs: u64,
+        #[arg(long)]
+        report_out: PathBuf,
     },
     /// Execute Lv 8 M1 verification suite (F-01 Kill-Switch Fabric & F-02 Capability/Taint Delegation)
     FabricSuite {
@@ -243,6 +285,61 @@ async fn main() -> Result<()> {
             eprintln!("veil-proxy listening on http://{}", gw.addr);
             tokio::signal::ctrl_c().await?;
             gw.shutdown().await;
+        }
+        Commands::ExecGuardSuite {
+            fanotify_sandbox_mount,
+            attempts,
+            json_out,
+        } => {
+            let report = run_f03_exec_guard_suite(fanotify_sandbox_mount.as_deref(), attempts)?;
+            let json_text = serde_json::to_string_pretty(&report)?;
+            if let Some(path) = json_out {
+                fs::write(&path, &json_text)?;
+            }
+            println!("{json_text}");
+            if !report.all_passed {
+                return Err(anyhow!("Lv 8 M2 F-03 exec-guard-suite failed"));
+            }
+        }
+        Commands::ExecGuardProbeChild { mode } => {
+            let install = mode == "after";
+            let probes = run_seccomp_probe_child(install)?;
+            println!("{}", serde_json::to_string(&probes)?);
+        }
+        Commands::VsockBridge {
+            vsock_port,
+            forward_tcp,
+        } => {
+            run_vsock_bridge(vsock_port, forward_tcp)?;
+        }
+        Commands::VsockGuestProbe {
+            host_cid,
+            host_port,
+        } => {
+            let report = run_vsock_guest_probe(host_cid, host_port)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.all_passed {
+                return Err(anyhow!("Lv 8 M2 F-04 vsock-guest-probe failed"));
+            }
+        }
+        Commands::HttpSinkOracle {
+            listen,
+            duration_secs,
+            report_out,
+        } => {
+            let sink = IndependentHttpSink::spawn_at(listen).await?;
+            eprintln!("HTTP_SINK_ORACLE_READY addr={}", sink.addr);
+            tokio::time::sleep(Duration::from_secs(duration_secs)).await;
+            let obs = sink.snapshot();
+            let total_bytes: usize = obs.iter().map(|o| o.body_bytes).sum();
+            let rep = serde_json::json!({
+                "listen": sink.addr.to_string(),
+                "requests_received": obs.len(),
+                "total_bytes_received": total_bytes,
+                "observations": obs,
+            });
+            fs::write(&report_out, serde_json::to_string_pretty(&rep)?)?;
+            sink.shutdown().await;
         }
         Commands::FabricSuite {
             work_dir,

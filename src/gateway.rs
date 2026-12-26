@@ -1182,7 +1182,11 @@ pub struct IndependentHttpSink {
 
 impl IndependentHttpSink {
     pub async fn spawn() -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        Self::spawn_at(SocketAddr::from(([127, 0, 0, 1], 0))).await
+    }
+
+    pub async fn spawn_at(bind: SocketAddr) -> Result<Self> {
+        let listener = TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
         let observations = Arc::new(Mutex::new(Vec::<SinkObservation>::new()));
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
