@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use veil_proxy::anchor::AntiEsrChain;
 use veil_proxy::bench_lv8::run_lv8_m1_fabric_suite;
+use veil_proxy::bench_lv8_m3::run_lv8_m3_suite;
 use veil_proxy::bench_m1::run_m1_suite;
 use veil_proxy::bench_m3::{run_m3_suite, send_base32_dns_exfil, IndependentDnsSink};
 use veil_proxy::broker::{BrokerEntry, CredentialBroker};
@@ -105,6 +106,13 @@ enum Commands {
         duration_secs: u64,
         #[arg(long)]
         report_out: PathBuf,
+    },
+    /// Execute Lv 8 M3 verification suite (F-05 Semantic Declassification & Timing Pacer, F-06 Signed Memory Pinning)
+    Lv8M3Suite {
+        #[arg(long, default_value = "/tmp/veil-proxy-lv8-m3")]
+        work_dir: PathBuf,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Execute Lv 8 M1 verification suite (F-01 Kill-Switch Fabric & F-02 Capability/Taint Delegation)
     FabricSuite {
@@ -340,6 +348,17 @@ async fn main() -> Result<()> {
             });
             fs::write(&report_out, serde_json::to_string_pretty(&rep)?)?;
             sink.shutdown().await;
+        }
+        Commands::Lv8M3Suite { work_dir, json_out } => {
+            let report = run_lv8_m3_suite(&work_dir).await?;
+            let json_text = serde_json::to_string_pretty(&report)?;
+            if let Some(path) = json_out {
+                fs::write(&path, &json_text)?;
+            }
+            println!("{json_text}");
+            if !report.all_passed {
+                return Err(anyhow!("Lv 8 M3 suite failed one or more assertions"));
+            }
         }
         Commands::FabricSuite {
             work_dir,

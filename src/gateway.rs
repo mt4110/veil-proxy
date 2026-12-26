@@ -17,6 +17,7 @@
 use crate::anchor::{AntiEsrChain, DecisionKind};
 use crate::broker::CredentialBroker;
 use crate::capability::{classify_request_operation, CapabilityToken, CapabilityVerifier};
+use crate::declass::{ConstantRatePacer, DeclassificationPolicy};
 use crate::fabric::{FabricController, KillSwitchEvent};
 use crate::mcp::McpGate;
 use crate::persistence::{now_epoch_ms, sha256_hex, BudgetSnapshot, PersistentStateStore};
@@ -134,6 +135,8 @@ pub struct GatewayState {
     pub mcp_gate: Option<Arc<McpGate>>,
     pub fabric: Option<Arc<FabricController>>,
     pub capability_verifier: Option<Arc<CapabilityVerifier>>,
+    pub declass_policy: Option<Arc<DeclassificationPolicy>>,
+    pub pacer: Option<Arc<ConstantRatePacer>>,
     tls_connector: Option<TlsConnector>,
     upstream_pool: Mutex<Vec<client_http1::SendRequest<Full<Bytes>>>>,
 }
@@ -172,6 +175,33 @@ impl GatewayState {
         fabric: Option<Arc<FabricController>>,
         capability_verifier: Option<Arc<CapabilityVerifier>>,
     ) -> Result<Arc<Self>> {
+        Self::with_full_fabric(
+            config,
+            scanner,
+            broker,
+            store,
+            chain,
+            mcp_gate,
+            fabric,
+            capability_verifier,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_full_fabric(
+        config: GatewayConfig,
+        scanner: ScannerEngine,
+        broker: CredentialBroker,
+        store: PersistentStateStore,
+        chain: AntiEsrChain,
+        mcp_gate: Option<Arc<McpGate>>,
+        fabric: Option<Arc<FabricController>>,
+        capability_verifier: Option<Arc<CapabilityVerifier>>,
+        declass_policy: Option<Arc<DeclassificationPolicy>>,
+        pacer: Option<Arc<ConstantRatePacer>>,
+    ) -> Result<Arc<Self>> {
         let tls_connector = if config.upstream_base_url.starts_with("https://") {
             Some(build_tls_connector(config.tls.custom_ca_pem.as_deref())?)
         } else {
@@ -187,6 +217,8 @@ impl GatewayState {
             mcp_gate,
             fabric,
             capability_verifier,
+            declass_policy,
+            pacer,
             tls_connector,
             upstream_pool: Mutex::new(Vec::new()),
         }))
@@ -546,6 +578,20 @@ async fn handle_request(
         }
     }
 
+    // 3c. Semantic Declassification Gate (INV-8.4): finite-domain schema enforcement
+    if let Some(declass) = &state.declass_policy {
+        if let Err(reason) = declass.validate_json(&raw_body) {
+            return Ok(record_and_deny(
+                &state,
+                req_hash,
+                DecisionKind::DenyDeclassification,
+                StatusCode::FORBIDDEN,
+                reason,
+                now_ms,
+            ));
+        }
+    }
+
     // 4. Cross-session persistent taint check
     let taint_hit = {
         let store = match state.store.lock() {
@@ -643,7 +689,10 @@ async fn handle_request(
         store.snapshot(&state.config.workload_id, &state.config.upstream_id, now_ms)
     };
 
-    // 6. All request checks passed (`CompleteNoFinding`): ONLY NOW connect to fixed upstream
+    // 6. All request checks passed (`CompleteNoFinding`): ONLY NOW pace (if configured) & connect to fixed upstream
+    if let Some(pacer) = &state.pacer {
+        pacer.pace().await;
+    }
     let injected_headers = state
         .broker
         .inject_headers_for_upstream(&state.config.upstream_id, requested_handle.as_deref());

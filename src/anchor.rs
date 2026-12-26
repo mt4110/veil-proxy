@@ -42,6 +42,8 @@ pub enum DecisionKind {
     DenyKillSwitch,
     DenyCapability,
     DenyTaintDelegation,
+    DenyDeclassification,
+    DenyMemoryEscalation,
 }
 
 impl DecisionKind {
