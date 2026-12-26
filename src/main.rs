@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use veil_proxy::anchor::AntiEsrChain;
+use veil_proxy::bench_lv8::run_lv8_m1_fabric_suite;
 use veil_proxy::bench_m1::run_m1_suite;
 use veil_proxy::bench_m3::{run_m3_suite, send_base32_dns_exfil, IndependentDnsSink};
 use veil_proxy::broker::{BrokerEntry, CredentialBroker};
@@ -62,6 +63,19 @@ enum Commands {
         mcp_pin_store: Option<PathBuf>,
         #[arg(long, default_value_t = true)]
         inspect_responses: bool,
+    },
+    /// Execute Lv 8 M1 verification suite (F-01 Kill-Switch Fabric & F-02 Capability/Taint Delegation)
+    FabricSuite {
+        #[arg(long, default_value = "/tmp/veil-proxy-lv8-m1")]
+        work_dir: PathBuf,
+        #[arg(long)]
+        external_kill_hook_cmd: Option<String>,
+        #[arg(long)]
+        source_layer: Option<String>,
+        #[arg(long)]
+        trigger_reason: Option<String>,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Execute Lv 7 M1 verification suite (K-01..K-03: HTTPS/SSE, MCP gate, Lethal Trifecta)
     M1Suite {
@@ -229,6 +243,31 @@ async fn main() -> Result<()> {
             eprintln!("veil-proxy listening on http://{}", gw.addr);
             tokio::signal::ctrl_c().await?;
             gw.shutdown().await;
+        }
+        Commands::FabricSuite {
+            work_dir,
+            external_kill_hook_cmd,
+            source_layer,
+            trigger_reason,
+            json_out,
+        } => {
+            let report = run_lv8_m1_fabric_suite(
+                &work_dir,
+                external_kill_hook_cmd.as_deref(),
+                source_layer.as_deref(),
+                trigger_reason.as_deref(),
+            )
+            .await?;
+            let json_text = serde_json::to_string_pretty(&report)?;
+            if let Some(path) = json_out {
+                fs::write(&path, &json_text)?;
+            }
+            println!("{json_text}");
+            if !report.all_passed {
+                return Err(anyhow!(
+                    "Lv 8 M1 fabric-suite failed one or more assertions"
+                ));
+            }
         }
         Commands::M1Suite {
             work_dir,
