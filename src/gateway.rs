@@ -16,6 +16,8 @@
 
 use crate::anchor::{AntiEsrChain, DecisionKind};
 use crate::broker::CredentialBroker;
+use crate::capability::{classify_request_operation, CapabilityToken, CapabilityVerifier};
+use crate::fabric::{FabricController, KillSwitchEvent};
 use crate::mcp::McpGate;
 use crate::persistence::{now_epoch_ms, sha256_hex, BudgetSnapshot, PersistentStateStore};
 use crate::scanner::{ScanOutcome, ScannerEngine};
@@ -130,6 +132,8 @@ pub struct GatewayState {
     pub store: Mutex<PersistentStateStore>,
     pub chain: Mutex<AntiEsrChain>,
     pub mcp_gate: Option<Arc<McpGate>>,
+    pub fabric: Option<Arc<FabricController>>,
+    pub capability_verifier: Option<Arc<CapabilityVerifier>>,
     tls_connector: Option<TlsConnector>,
     upstream_pool: Mutex<Vec<client_http1::SendRequest<Full<Bytes>>>>,
 }
@@ -154,6 +158,20 @@ impl GatewayState {
         chain: AntiEsrChain,
         mcp_gate: Option<Arc<McpGate>>,
     ) -> Result<Arc<Self>> {
+        Self::with_fabric(config, scanner, broker, store, chain, mcp_gate, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_fabric(
+        config: GatewayConfig,
+        scanner: ScannerEngine,
+        broker: CredentialBroker,
+        store: PersistentStateStore,
+        chain: AntiEsrChain,
+        mcp_gate: Option<Arc<McpGate>>,
+        fabric: Option<Arc<FabricController>>,
+        capability_verifier: Option<Arc<CapabilityVerifier>>,
+    ) -> Result<Arc<Self>> {
         let tls_connector = if config.upstream_base_url.starts_with("https://") {
             Some(build_tls_connector(config.tls.custom_ca_pem.as_deref())?)
         } else {
@@ -167,6 +185,8 @@ impl GatewayState {
             store: Mutex::new(store),
             chain: Mutex::new(chain),
             mcp_gate,
+            fabric,
+            capability_verifier,
             tls_connector,
             upstream_pool: Mutex::new(Vec::new()),
         }))
@@ -290,6 +310,11 @@ async fn handle_request(
         ));
     }
 
+    // Cross-Layer Kill-Switch Bus admin endpoint (strictly Ed25519-verified; never forwards upstream)
+    if req.method() == Method::POST && req.uri().path() == "/_veil/kill-switch" {
+        return Ok(handle_kill_switch_endpoint(&state, req).await);
+    }
+
     // 1. Optional local auth token check (loopback defense-in-depth)
     if let Some(expected) = &state.config.local_auth_token {
         let provided = req
@@ -314,6 +339,16 @@ async fn handle_request(
     let requested_handle = req
         .headers()
         .get("x-veil-cred-handle")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let session_header = req
+        .headers()
+        .get("x-veil-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let capability_header = req
+        .headers()
+        .get("x-veil-capability")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let accept_header = req
@@ -359,6 +394,87 @@ async fn handle_request(
     }
 
     let req_hash = sha256_hex(&raw_body);
+
+    // 1b. Cross-Layer Kill-Switch revocation check (INV-8.1) & Capability/Taint enforcement (INV-8.2)
+    let mut effective_session_id = session_header.clone();
+    if let Some(verifier) = &state.capability_verifier {
+        let Some(raw_tok) = capability_header.as_deref() else {
+            return Ok(record_and_deny(
+                &state,
+                req_hash,
+                DecisionKind::DenyCapability,
+                StatusCode::FORBIDDEN,
+                "missing_capability_token".to_string(),
+                now_ms,
+            ));
+        };
+        let token = match CapabilityToken::from_header_value(raw_tok) {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok(record_and_deny(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyCapability,
+                    StatusCode::FORBIDDEN,
+                    format!("malformed_capability_token:{e}"),
+                    now_ms,
+                ));
+            }
+        };
+        if let Some(sid) = token.session_id() {
+            effective_session_id = Some(sid.to_string());
+        }
+        if let Some(fabric) = &state.fabric {
+            if fabric.is_revoked(effective_session_id.as_deref(), &state.config.workload_id) {
+                return Ok(record_and_deny(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyKillSwitch,
+                    StatusCode::FORBIDDEN,
+                    "session_revoked_by_kill_switch".to_string(),
+                    now_ms,
+                ));
+            }
+        }
+        let session_taint_latched = state
+            .fabric
+            .as_ref()
+            .and_then(|f| {
+                effective_session_id
+                    .as_deref()
+                    .map(|sid| f.is_session_tainted(sid))
+            })
+            .unwrap_or(false);
+        let req_op = classify_request_operation(&raw_body);
+        if let Err(cap_err) =
+            verifier.verify_and_authorize(&token, session_taint_latched, &req_op, now_ms)
+        {
+            let kind = if cap_err.is_taint_denial() {
+                DecisionKind::DenyTaintDelegation
+            } else {
+                DecisionKind::DenyCapability
+            };
+            return Ok(record_and_deny(
+                &state,
+                req_hash,
+                kind,
+                StatusCode::FORBIDDEN,
+                cap_err.reason(),
+                now_ms,
+            ));
+        }
+    } else if let Some(fabric) = &state.fabric {
+        if fabric.is_revoked(effective_session_id.as_deref(), &state.config.workload_id) {
+            return Ok(record_and_deny(
+                &state,
+                req_hash,
+                DecisionKind::DenyKillSwitch,
+                StatusCode::FORBIDDEN,
+                "session_revoked_by_kill_switch".to_string(),
+                now_ms,
+            ));
+        }
+    }
 
     // 2. Credential Broker canary / handle breach check (checks raw body + URI query)
     let corpus = format!("{path_and_query}\n{}", String::from_utf8_lossy(&raw_body));
@@ -576,6 +692,18 @@ async fn handle_request(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
+
+    // Server-side irreversible session taint latch when upstream marks response data untrusted
+    if let (Some(fabric), Some(sid)) = (&state.fabric, effective_session_id.as_deref()) {
+        let untrusted_hdr = up_resp
+            .headers()
+            .get("x-veil-data-trust")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("untrusted"));
+        if untrusted_hdr {
+            fabric.latch_session_taint(sid, format!("upstream_untrusted_header:{path_and_query}"));
+        }
+    }
 
     // 8. True SSE streaming pass-through (`text/event-stream`) with fail-closed chunk inspection
     //    (intentionally drops pooled_sender on finish/abort so aborted streams never reuse sockets)
@@ -1110,5 +1238,73 @@ impl IndependentHttpSink {
             let _ = tx.send(());
         }
         let _ = self.handle.await;
+    }
+}
+
+async fn handle_kill_switch_endpoint(
+    state: &Arc<GatewayState>,
+    req: Request<Incoming>,
+) -> Response<GatewayBody> {
+    let Some(fabric) = &state.fabric else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            r#"{"error":"fabric_kill_switch_not_enabled"}"#.to_string(),
+            "deny_fail_closed",
+        );
+    };
+    let mut body_stream = req.into_body();
+    let mut raw = Vec::new();
+    while let Some(frame_res) = body_stream.frame().await {
+        let Ok(frame) = frame_res else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"kill_switch_body_read_error"}"#.to_string(),
+                "deny_fail_closed",
+            );
+        };
+        if let Some(chunk) = frame.data_ref() {
+            if raw.len().saturating_add(chunk.len()) > 65_536 {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    r#"{"error":"kill_switch_body_too_large"}"#.to_string(),
+                    "deny_fail_closed",
+                );
+            }
+            raw.extend_from_slice(chunk);
+        }
+    }
+    let event: KillSwitchEvent = match serde_json::from_slice(&raw) {
+        Ok(ev) => ev,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": format!("invalid_kill_switch_json:{e}")}).to_string(),
+                "deny_fail_closed",
+            );
+        }
+    };
+    match fabric.trigger_kill_switch(&event) {
+        Ok(receipt) => {
+            let snap = {
+                let mut store = state.store.lock().unwrap();
+                store.snapshot(
+                    &state.config.workload_id,
+                    &state.config.upstream_id,
+                    now_epoch_ms(),
+                )
+            };
+            let req_hash = sha256_hex(&raw);
+            let resp_body = serde_json::to_string(&receipt).unwrap_or_else(|_| "{}".to_string());
+            let resp_hash = sha256_hex(resp_body.as_bytes());
+            if let Ok(mut chain) = state.chain.lock() {
+                let _ = chain.append(req_hash, resp_hash, DecisionKind::DenyKillSwitch, snap);
+            }
+            json_response(StatusCode::OK, resp_body, "deny_kill_switch")
+        }
+        Err(err) => json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"blocked": true, "error": err.to_string()}).to_string(),
+            "deny_fail_closed",
+        ),
     }
 }

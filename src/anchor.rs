@@ -39,6 +39,9 @@ pub enum DecisionKind {
     DenyMcpPoisoning,
     DenyMcpSqlDestructive,
     DenyResponseDlp,
+    DenyKillSwitch,
+    DenyCapability,
+    DenyTaintDelegation,
 }
 
 impl DecisionKind {
