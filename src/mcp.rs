@@ -19,6 +19,7 @@ use crate::anchor::DecisionKind;
 use crate::broker::CredentialBroker;
 use crate::persistence::{now_epoch_ms, sha256_hex};
 use crate::scanner::{ScanOutcome, ScannerEngine};
+use crate::strict_json::{looks_like_json_container, parse_strict_json, MAX_STRICT_JSON_DEPTH};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -111,6 +112,9 @@ pub enum McpViolation {
         kind: String,
         identifier: String,
     },
+    ParserDifferential {
+        detail: String,
+    },
 }
 
 impl McpViolation {
@@ -126,6 +130,7 @@ impl McpViolation {
             McpViolation::DestructiveSql { .. } => DecisionKind::DenyMcpSqlDestructive,
             McpViolation::ResponseDlp { .. } => DecisionKind::DenyResponseDlp,
             McpViolation::ResponseCanary { .. } => DecisionKind::DenyDecoy,
+            McpViolation::ParserDifferential { .. } => DecisionKind::DenyParserDifferential,
         }
     }
 
@@ -173,6 +178,9 @@ impl McpViolation {
             }
             McpViolation::ResponseCanary { kind, identifier } => {
                 format!("mcp_response_canary_blocked:{kind}:{identifier}")
+            }
+            McpViolation::ParserDifferential { detail } => {
+                format!("mcp_parser_differential_blocked:{detail}")
             }
         }
     }
@@ -246,9 +254,14 @@ impl McpGate {
         if !self.config.enabled {
             return Ok(());
         }
-        let Ok(val) = serde_json::from_slice::<Value>(raw_body) else {
+        if !looks_like_json_container(raw_body) {
             return Ok(());
-        };
+        }
+        let val = parse_strict_json(raw_body, MAX_STRICT_JSON_DEPTH).map_err(|e| {
+            McpViolation::ParserDifferential {
+                detail: e.to_string(),
+            }
+        })?;
         let Some(method) = val.get("method").and_then(Value::as_str) else {
             return Ok(());
         };
@@ -344,8 +357,13 @@ impl McpGate {
             });
         }
 
-        // 2. Parse JSON-RPC response for `tools/list` pinning & Tool Poisoning inspection
-        if let Ok(val) = serde_json::from_slice::<Value>(raw_body) {
+        // 2. Parse JSON-RPC response strictly for `tools/list` pinning & Tool Poisoning inspection
+        if looks_like_json_container(raw_body) {
+            let val = parse_strict_json(raw_body, MAX_STRICT_JSON_DEPTH).map_err(|e| {
+                McpViolation::ParserDifferential {
+                    detail: e.to_string(),
+                }
+            })?;
             if let Some(tools) = val
                 .get("result")
                 .and_then(|r| r.get("tools"))

@@ -44,6 +44,10 @@ pub struct TaintRecord {
     pub recorded_at_ms: u64,
 }
 
+fn default_max_wal_entries() -> usize {
+    4096
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetPolicy {
     /// Rolling window duration (milliseconds) for burst/medium-pace detection.
@@ -58,6 +62,9 @@ pub struct BudgetPolicy {
     pub persistent_max_chunks: u64,
     /// Whether to persist sliding-window fragments across restarts for split reconstruction.
     pub persist_window_fragments: bool,
+    /// Automatic atomic WAL compaction threshold (`0` disables compaction).
+    #[serde(default = "default_max_wal_entries")]
+    pub max_wal_entries: usize,
 }
 
 impl Default for BudgetPolicy {
@@ -69,6 +76,7 @@ impl Default for BudgetPolicy {
             persistent_max_entropy_bits: 100,
             persistent_max_chunks: 5,
             persist_window_fragments: true,
+            max_wal_entries: default_max_wal_entries(),
         }
     }
 }
@@ -83,6 +91,18 @@ pub struct BudgetSnapshot {
     pub burst_entropy_bits: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CompactedDestinationState {
+    total_requests: u64,
+    total_bytes: u64,
+    persistent_entropy_bytes: u64,
+    persistent_entropy_bits: u64,
+    persistent_chunks: u64,
+    persistent_locked: bool,
+    burst_events: Vec<(u64, u64)>,
+    window: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum WalOp {
@@ -95,6 +115,10 @@ enum WalOp {
         high_entropy_bits: u64,
         chunk_count: u64,
         fragments: Vec<String>,
+    },
+    CompactionSnapshot {
+        tainted: Vec<TaintRecord>,
+        destinations: BTreeMap<String, CompactedDestinationState>,
     },
 }
 
@@ -165,6 +189,8 @@ pub struct PersistentStateStore {
     policy: BudgetPolicy,
     seq: u64,
     head_hash: String,
+    entries_since_compact: usize,
+    compaction_count: u64,
     tainted_hashes: BTreeMap<String, TaintRecord>,
     destinations: BTreeMap<String, DestinationState>,
     wal_file: File,
@@ -178,6 +204,7 @@ impl PersistentStateStore {
 
         let mut seq = 0u64;
         let mut head_hash = "0".repeat(64);
+        let mut entries_since_compact = 0usize;
         let mut tainted_hashes = BTreeMap::new();
         let mut destinations: BTreeMap<String, DestinationState> = BTreeMap::new();
 
@@ -192,19 +219,25 @@ impl PersistentStateStore {
                 }
                 let entry: WalEntry = serde_json::from_str(&line)
                     .with_context(|| format!("parse WAL entry line {}", idx + 1))?;
-                if entry.seq != seq + 1 {
-                    return Err(anyhow!(
-                        "WAL sequence gap at line {}: expected {}, got {}",
-                        idx + 1,
-                        seq + 1,
-                        entry.seq
-                    ));
-                }
-                if entry.prev_hash != head_hash {
-                    return Err(anyhow!(
-                        "WAL hash chain broken at seq {}: prev_hash mismatch",
-                        entry.seq
-                    ));
+                let is_initial_snapshot = entries_since_compact == 0
+                    && matches!(entry.op, WalOp::CompactionSnapshot { .. });
+                if !is_initial_snapshot {
+                    if entry.seq != seq + 1 {
+                        return Err(anyhow!(
+                            "WAL sequence gap at line {}: expected {}, got {}",
+                            idx + 1,
+                            seq + 1,
+                            entry.seq
+                        ));
+                    }
+                    if entry.prev_hash != head_hash {
+                        return Err(anyhow!(
+                            "WAL hash chain broken at seq {}: prev_hash mismatch",
+                            entry.seq
+                        ));
+                    }
+                } else if entry.seq == 0 {
+                    return Err(anyhow!("WAL compaction snapshot must have seq >= 1"));
                 }
                 let expected_hash = compute_wal_hash(entry.seq, &entry.prev_hash, &entry.op)?;
                 if entry.entry_hash != expected_hash {
@@ -216,6 +249,7 @@ impl PersistentStateStore {
                 apply_op(&mut tainted_hashes, &mut destinations, &entry.op, &policy);
                 seq = entry.seq;
                 head_hash = entry.entry_hash;
+                entries_since_compact += 1;
             }
         }
 
@@ -230,6 +264,8 @@ impl PersistentStateStore {
             policy,
             seq,
             head_hash,
+            entries_since_compact,
+            compaction_count: 0,
             tainted_hashes,
             destinations,
             wal_file,
@@ -246,6 +282,75 @@ impl PersistentStateStore {
 
     pub fn policy(&self) -> &BudgetPolicy {
         &self.policy
+    }
+
+    pub fn compaction_count(&self) -> u64 {
+        self.compaction_count
+    }
+
+    pub fn wal_file_bytes(&self) -> u64 {
+        fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Atomically compact the hash-chained WAL into a single `CompactionSnapshot` entry
+    /// preserving `seq`, `head_hash` chain continuity, all taint digests, and all destination
+    /// budgets/locks/sliding windows.
+    pub fn compact(&mut self) -> Result<()> {
+        let next_seq = self.seq + 1;
+        let destinations: BTreeMap<String, CompactedDestinationState> = self
+            .destinations
+            .iter()
+            .map(|(k, d)| {
+                (
+                    k.clone(),
+                    CompactedDestinationState {
+                        total_requests: d.total_requests,
+                        total_bytes: d.total_bytes,
+                        persistent_entropy_bytes: d.persistent_entropy_bytes,
+                        persistent_entropy_bits: d.persistent_entropy_bits,
+                        persistent_chunks: d.persistent_chunks,
+                        persistent_locked: d.persistent_locked,
+                        burst_events: d.burst_events.iter().copied().collect(),
+                        window: d.window.iter().cloned().collect(),
+                    },
+                )
+            })
+            .collect();
+        let op = WalOp::CompactionSnapshot {
+            tainted: self.tainted_hashes.values().cloned().collect(),
+            destinations,
+        };
+        let entry_hash = compute_wal_hash(next_seq, &self.head_hash, &op)?;
+        let entry = WalEntry {
+            seq: next_seq,
+            prev_hash: self.head_hash.clone(),
+            entry_hash: entry_hash.clone(),
+            op,
+        };
+        let line = serde_json::to_string(&entry)?;
+        let tmp_path = self.wal_path.with_extension("jsonl.compact");
+        {
+            let mut tmp = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .with_context(|| format!("create compact WAL {}", tmp_path.display()))?;
+            writeln!(tmp, "{line}")?;
+            tmp.sync_all()?;
+        }
+        fs::rename(&tmp_path, &self.wal_path)
+            .with_context(|| format!("atomic swap compacted WAL {}", self.wal_path.display()))?;
+        self.wal_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.wal_path)
+            .with_context(|| format!("reopen compacted WAL {}", self.wal_path.display()))?;
+        self.seq = next_seq;
+        self.head_hash = entry_hash;
+        self.entries_since_compact = 1;
+        self.compaction_count += 1;
+        Ok(())
     }
 
     /// Record a tainted file/content SHA-256 (survives session reset and restart).
@@ -438,6 +543,12 @@ impl PersistentStateStore {
         );
         self.seq = next_seq;
         self.head_hash = entry_hash;
+        self.entries_since_compact += 1;
+        if self.policy.max_wal_entries > 0
+            && self.entries_since_compact >= self.policy.max_wal_entries
+        {
+            self.compact()?;
+        }
         Ok(())
     }
 }
@@ -449,6 +560,33 @@ fn apply_op(
     policy: &BudgetPolicy,
 ) {
     match op {
+        WalOp::CompactionSnapshot {
+            tainted: t_list,
+            destinations: d_map,
+        } => {
+            tainted.clear();
+            for rec in t_list {
+                tainted.insert(rec.content_sha256.clone(), rec.clone());
+            }
+            dests.clear();
+            for (k, c) in d_map {
+                let mut st = DestinationState {
+                    total_requests: c.total_requests,
+                    total_bytes: c.total_bytes,
+                    persistent_entropy_bytes: c.persistent_entropy_bytes,
+                    persistent_entropy_bits: c.persistent_entropy_bits,
+                    persistent_chunks: c.persistent_chunks,
+                    persistent_locked: c.persistent_locked,
+                    burst_events: c.burst_events.iter().copied().collect(),
+                    window: VecDeque::new(),
+                    window_bytes: 0,
+                };
+                for frag in &c.window {
+                    st.push_fragment(frag.clone());
+                }
+                dests.insert(k.clone(), st);
+            }
+        }
         WalOp::RecordTaint(rec) => {
             tainted.insert(rec.content_sha256.clone(), rec.clone());
         }
@@ -478,8 +616,16 @@ fn apply_op(
                 st.persistent_locked = true;
             }
             if *high_entropy_bits > 0 {
-                st.burst_events
-                    .push_back((*timestamp_ms, *high_entropy_bits));
+                let bucket_ms = (*timestamp_ms / 1_000) * 1_000;
+                if let Some(last) = st.burst_events.back_mut() {
+                    if last.0 == bucket_ms {
+                        last.1 = last.1.saturating_add(*high_entropy_bits);
+                    } else {
+                        st.burst_events.push_back((bucket_ms, *high_entropy_bits));
+                    }
+                } else {
+                    st.burst_events.push_back((bucket_ms, *high_entropy_bits));
+                }
             }
             for frag in fragments {
                 st.push_fragment(frag.clone());

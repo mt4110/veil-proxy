@@ -30,8 +30,8 @@ pub enum RuleProfile {
     /// Disables unlabeled 12-digit numeric heuristic only (`pii.jp.mynumber.unlabeled`).
     NoUnlabeledPii,
     /// API gateway profile: keeps all secret & labeled JP PII rules active while
-    /// disabling heuristics that false-positive on standard JSON keys (`"token"`)
-    /// and unlabeled 12-digit IDs (`order_id`, UUID tails).
+    /// disabling unlabeled heuristics that false-positive on standard JSON keys (`"token"`)
+    /// and bare numeric IDs (7-digit JSON-RPC `id`, 12-digit `order_id`, UUID tails).
     GatewayStrict,
 }
 
@@ -40,7 +40,11 @@ impl RuleProfile {
         match self {
             RuleProfile::FullDefault => &[],
             RuleProfile::NoUnlabeledPii => &["pii.jp.mynumber.unlabeled"],
-            RuleProfile::GatewayStrict => &["pii.jp.mynumber.unlabeled", "pii.pay.token.keyword"],
+            RuleProfile::GatewayStrict => &[
+                "pii.jp.mynumber.unlabeled",
+                "pii.jp.postal_code",
+                "pii.pay.token.keyword",
+            ],
         }
     }
 }
