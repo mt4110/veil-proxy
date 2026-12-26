@@ -13,6 +13,7 @@ use crate::mcp::{McpGateConfig, DEFAULT_MAX_TOOL_ARGS_BYTES};
 use crate::scanner::{
     RuleProfile, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH, DEFAULT_SCAN_TIMEOUT_MS,
 };
+use crate::telemetry::SiemFormat;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -30,6 +31,8 @@ pub struct ProxyConfigFile {
     pub mcp: McpSection,
     #[serde(default)]
     pub persistence: PersistenceSection,
+    #[serde(default)]
+    pub telemetry: TelemetrySection,
     #[serde(default)]
     pub broker: Vec<BrokerSectionEntry>,
 }
@@ -135,6 +138,26 @@ impl Default for PersistenceSection {
             enable_stealth_and_budget: true,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TelemetrySection {
+    pub siem_log_path: Option<PathBuf>,
+    #[serde(default = "default_siem_format")]
+    pub siem_format: SiemFormat,
+}
+
+impl Default for TelemetrySection {
+    fn default() -> Self {
+        Self {
+            siem_log_path: None,
+            siem_format: SiemFormat::OtelJson,
+        }
+    }
+}
+
+fn default_siem_format() -> SiemFormat {
+    SiemFormat::OtelJson
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
