@@ -11,6 +11,7 @@ pub mod config;
 pub mod declass;
 pub mod exec_guard;
 pub mod fabric;
+pub use veil_formal_model as formal_model;
 pub mod gateway;
 pub mod keeper;
 pub mod mcp;

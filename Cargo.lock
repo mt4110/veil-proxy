@@ -1809,6 +1809,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "veil-formal-model"
+version = "0.1.0"
+
+[[package]]
 name = "veil-proxy"
 version = "0.3.0-alpha.1"
 dependencies = [
@@ -1839,6 +1843,7 @@ dependencies = [
  "toml 0.8.23",
  "veil-config",
  "veil-core",
+ "veil-formal-model",
  "webpki-roots",
  "zeroize",
 ]

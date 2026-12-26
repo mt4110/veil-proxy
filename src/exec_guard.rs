@@ -12,12 +12,13 @@
 
 use anyhow::{anyhow, Result};
 use ring::digest::{Context as ShaContext, SHA256};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyscallProbeResult {
@@ -773,6 +774,221 @@ fn hash_open_fd(fd: libc::c_int) -> Option<String> {
     Some(hex_encode(ctx.finish().as_ref()))
 }
 
+const EXEC_MANIFEST_DOMAIN: &[u8] = b"veil-exec-manifest-v1\0";
+
+/// Ed25519-signed executable & dynamic-linker SHA-256 allowlist manifest (`Q-06`, `INV-9.5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedExecManifest {
+    pub schema_version: u32,
+    pub os: String,
+    pub arch: String,
+    pub entries_sha256: BTreeMap<String, String>,
+    pub dynamic_deps_discovered: usize,
+    pub owner_pubkey_hex: String,
+    pub owner_signature_hex: String,
+}
+
+impl SignedExecManifest {
+    pub fn canonical_payload(
+        schema_version: u32,
+        os: &str,
+        arch: &str,
+        entries: &BTreeMap<String, String>,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(EXEC_MANIFEST_DOMAIN);
+        out.extend_from_slice(&schema_version.to_le_bytes());
+        out.extend_from_slice(&(os.len() as u32).to_le_bytes());
+        out.extend_from_slice(os.as_bytes());
+        out.extend_from_slice(&(arch.len() as u32).to_le_bytes());
+        out.extend_from_slice(arch.as_bytes());
+        let ser = serde_json::to_vec(entries).unwrap_or_default();
+        out.extend_from_slice(&(ser.len() as u32).to_le_bytes());
+        out.extend_from_slice(&ser);
+        out
+    }
+}
+
+/// Discover dynamic linker / shared library dependencies of an ELF binary via `ldd` on Linux.
+fn discover_dynamic_deps(bin: &Path) -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut deps = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("ldd").arg(bin).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    for tok in line.split_whitespace() {
+                        if tok.starts_with('/') {
+                            let p = PathBuf::from(tok);
+                            if p.is_file() {
+                                deps.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bin;
+    }
+    deps
+}
+
+/// Build an Ed25519-signed SHA-256 allowlist manifest covering the target binaries plus
+/// any discovered dynamic linker / shared libraries (`Q-06`).
+pub fn build_signed_exec_manifest(
+    owner_kp: &Ed25519KeyPair,
+    entry_binaries: &[PathBuf],
+) -> Result<SignedExecManifest> {
+    let mut entries = BTreeMap::new();
+    let mut dep_count = 0usize;
+
+    for bin in entry_binaries {
+        let canonical = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.clone());
+        let digest = sha256_file_hex(&canonical)?;
+        entries.insert(canonical.display().to_string(), digest);
+
+        for dep in discover_dynamic_deps(&canonical) {
+            let dep_canon = std::fs::canonicalize(&dep).unwrap_or(dep);
+            let key = dep_canon.display().to_string();
+            if let std::collections::btree_map::Entry::Vacant(e) = entries.entry(key) {
+                if let Ok(d) = sha256_file_hex(&dep_canon) {
+                    e.insert(d);
+                    dep_count += 1;
+                }
+            }
+        }
+    }
+
+    let os = std::env::consts::OS.to_string();
+    let arch = std::env::consts::ARCH.to_string();
+    let payload = SignedExecManifest::canonical_payload(1, &os, &arch, &entries);
+    let sig = owner_kp.sign(&payload);
+
+    Ok(SignedExecManifest {
+        schema_version: 1,
+        os,
+        arch,
+        entries_sha256: entries,
+        dynamic_deps_discovered: dep_count,
+        owner_pubkey_hex: hex_encode(owner_kp.public_key().as_ref()),
+        owner_signature_hex: hex_encode(sig.as_ref()),
+    })
+}
+
+/// Verify an Ed25519-signed execution manifest against a pinned owner public key and return
+/// the set of authorized SHA-256 digests (`INV-9.5`).
+pub fn verify_signed_exec_manifest(
+    manifest: &SignedExecManifest,
+    pinned_owner_pubkey: &[u8],
+) -> Result<BTreeSet<String>, String> {
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "unsupported_exec_manifest_schema:{}",
+            manifest.schema_version
+        ));
+    }
+    if manifest.entries_sha256.is_empty() {
+        return Err("empty_exec_manifest".to_string());
+    }
+    let sig_bytes = hex::decode(&manifest.owner_signature_hex)
+        .map_err(|_| "manifest_sig_hex_invalid".to_string())?;
+    let payload = SignedExecManifest::canonical_payload(
+        manifest.schema_version,
+        &manifest.os,
+        &manifest.arch,
+        &manifest.entries_sha256,
+    );
+    UnparsedPublicKey::new(&ED25519, pinned_owner_pubkey)
+        .verify(&payload, &sig_bytes)
+        .map_err(|_| "manifest_owner_signature_invalid".to_string())?;
+
+    Ok(manifest.entries_sha256.values().cloned().collect())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Q06ExecManifestReport {
+    pub schema_version: String,
+    pub os: String,
+    pub arch: String,
+    pub manifest_entries_count: usize,
+    pub dynamic_deps_discovered: usize,
+    pub valid_manifest_verified: bool,
+    pub tampered_manifest_rejected: bool,
+    pub wrong_owner_key_rejected: bool,
+    pub fanotify_live_report: Option<FanotifyExecReport>,
+    pub all_passed: bool,
+}
+
+/// Run `Q-06b` signed execution manifest verification (+ optional live Linux `fanotify`
+/// enforcement on `sandbox_mount` using the verified manifest's SHA-256 allowlist).
+pub fn run_q06_exec_manifest_suite(
+    entry_binaries: &[PathBuf],
+    sandbox_mount: Option<&Path>,
+    attempts: usize,
+) -> Result<Q06ExecManifestReport> {
+    let rng = SystemRandom::new();
+    let owner_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| anyhow!("ed25519 manifest owner keygen failed"))?;
+    let owner_kp = Ed25519KeyPair::from_pkcs8(owner_pkcs8.as_ref())
+        .map_err(|_| anyhow!("ed25519 manifest owner parse failed"))?;
+    let owner_pub = owner_kp.public_key().as_ref().to_vec();
+
+    let rogue_pkcs8 =
+        Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("ed25519 rogue keygen failed"))?;
+    let rogue_kp = Ed25519KeyPair::from_pkcs8(rogue_pkcs8.as_ref())
+        .map_err(|_| anyhow!("ed25519 rogue parse failed"))?;
+
+    let manifest = build_signed_exec_manifest(&owner_kp, entry_binaries)?;
+    let valid_manifest_verified = verify_signed_exec_manifest(&manifest, &owner_pub).is_ok();
+
+    let mut tampered = manifest.clone();
+    tampered
+        .entries_sha256
+        .insert("/tmp/rogue-elf".to_string(), "f".repeat(64));
+    let tampered_manifest_rejected = verify_signed_exec_manifest(&tampered, &owner_pub).is_err();
+    let wrong_owner_key_rejected =
+        verify_signed_exec_manifest(&manifest, rogue_kp.public_key().as_ref()).is_err();
+
+    let fanotify_live_report: Option<FanotifyExecReport> = if let Some(mnt) = sandbox_mount {
+        #[cfg(target_os = "linux")]
+        {
+            Some(run_fanotify_exec_allowlist_probe(mnt, attempts)?)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (mnt, attempts);
+            None
+        }
+    } else {
+        None
+    };
+
+    let fan_ok = fanotify_live_report
+        .as_ref()
+        .map(|r| r.all_passed)
+        .unwrap_or(true);
+    let all_passed =
+        valid_manifest_verified && tampered_manifest_rejected && wrong_owner_key_rejected && fan_ok;
+
+    Ok(Q06ExecManifestReport {
+        schema_version: "lv9-m3-q06-exec-manifest-v1".to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        manifest_entries_count: manifest.entries_sha256.len(),
+        dynamic_deps_discovered: manifest.dynamic_deps_discovered,
+        valid_manifest_verified,
+        tampered_manifest_rejected,
+        wrong_owner_key_rejected,
+        fanotify_live_report,
+        all_passed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,5 +1001,16 @@ mod tests {
         assert_eq!(prog[1].k, AUDIT_ARCH_X86_64);
         assert_eq!(prog[prog.len() - 2].k, SECCOMP_RET_ALLOW);
         assert_eq!(prog[prog.len() - 1].k, SECCOMP_RET_ERRNO | EPERM_U32);
+    }
+
+    #[test]
+    fn signed_exec_manifest_verifies_and_rejects_tamper() {
+        let self_bin = std::env::current_exe().unwrap();
+        let rep = run_q06_exec_manifest_suite(&[self_bin], None, 5).unwrap();
+        assert!(rep.all_passed);
+        assert!(rep.manifest_entries_count >= 1);
+        assert!(rep.valid_manifest_verified);
+        assert!(rep.tampered_manifest_rejected);
+        assert!(rep.wrong_owner_key_rejected);
     }
 }

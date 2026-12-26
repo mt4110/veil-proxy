@@ -13,7 +13,9 @@ use veil_proxy::bench_m1::run_m1_suite;
 use veil_proxy::bench_m3::{run_m3_suite, send_base32_dns_exfil, IndependentDnsSink};
 use veil_proxy::broker::{BrokerEntry, CredentialBroker};
 use veil_proxy::config::ProxyConfigFile;
-use veil_proxy::exec_guard::{run_f03_exec_guard_suite, run_seccomp_probe_child};
+use veil_proxy::exec_guard::{
+    run_f03_exec_guard_suite, run_q06_exec_manifest_suite, run_seccomp_probe_child,
+};
 use veil_proxy::gateway::{
     spawn_gateway, GatewayConfig, GatewayState, IndependentHttpSink, UpstreamTlsConfig,
 };
@@ -70,6 +72,17 @@ enum Commands {
         mcp_pin_store: Option<PathBuf>,
         #[arg(long, default_value_t = true)]
         inspect_responses: bool,
+    },
+    /// Execute Lv 9 M3 Q-06b signed fanotify execution manifest suite (+ optional live Linux fanotify)
+    ExecManifestSuite {
+        #[arg(long)]
+        bin: Vec<PathBuf>,
+        #[arg(long)]
+        fanotify_sandbox_mount: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        attempts: usize,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Execute Lv 8 M2 F-03 verification suite (Linux seccomp io_uring/memfd/ptrace + fanotify exec allowlist)
     ExecGuardSuite {
@@ -344,6 +357,33 @@ async fn main() -> Result<()> {
             eprintln!("veil-proxy listening on http://{}", gw.addr);
             tokio::signal::ctrl_c().await?;
             gw.shutdown().await;
+        }
+        Commands::ExecManifestSuite {
+            bin,
+            fanotify_sandbox_mount,
+            attempts,
+            json_out,
+        } => {
+            let targets = if bin.is_empty() {
+                vec![std::env::current_exe()?]
+            } else {
+                bin
+            };
+            let report =
+                run_q06_exec_manifest_suite(&targets, fanotify_sandbox_mount.as_deref(), attempts)?;
+            let json = serde_json::to_string_pretty(&report)?;
+            if let Some(out) = json_out {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out, &json)?;
+            }
+            println!("{json}");
+            if !report.all_passed {
+                return Err(anyhow!(
+                    "Lv 9 M3 exec-manifest-suite failed one or more assertions"
+                ));
+            }
         }
         Commands::ExecGuardSuite {
             fanotify_sandbox_mount,
