@@ -1,9 +1,12 @@
 pub mod amnesia;
 pub mod anchor;
+pub mod bench_m1;
 pub mod bench_m3;
 pub mod broker;
+pub mod config;
 pub mod gateway;
 pub mod keeper;
+pub mod mcp;
 pub mod persistence;
 pub mod scanner;
 pub mod stealth;

@@ -1,11 +1,10 @@
-# veil-proxy (`v0.1.0-alpha.1`)
+# veil-proxy
 
-`veil-core`（[`mt4110/veil-rs`](https://github.com/mt4110/veil-rs) `rev=b452e3b`）をインプロセス直結した、Pure Rust 製・常駐型ローカル DLP ゲートウェイおよび Lv 6 検証リファレンスです。
+`veil-core`（[`mt4110/veil-rs`](https://github.com/mt4110/veil-rs) `rev=b452e3b`）をインプロセス直結した、Pure Rust 製・常駐型ローカル HTTPS/SSE/MCP DLP ゲートウェイです。
 
-> **ステータス（`v0.1.0-alpha.1`）と範囲・制約**:
-> - 本リリースは **ローカル HTTP/1.1 ループバック専用 MVP および Lv 6 検証リファレンス実装** です。
-> - 上流への HTTPS/TLS クライアント終端、SSE ストリーミング透過、外部設定ファイル駆動は現時点では未実装であり、本番 AI API へのドロップイン代替ではありません。
-> - 全通信の保護や機密情報の完全検出を保証するものではなく、未認可の UDP/53・UDP/443 等は `veil-warden`（cgroup eBPF）や `veil-keeper`（AppArmor）と併用してカーネル層で遮断する前提です。
+> **ステータスと範囲・制約**:
+> - ループバック待受から固定上流 HTTP/HTTPS（`rustls` + SNI/CA 検証・リダイレクト拒否・Keep-Alive 接続プール）へ **Inspect-Before-Forward** で中継し、SSE ストリーミング透過、MCP JSON-RPC 2.0 ゲート（`tools/list` SHA-256 永続ピン留め・Tool Poisoning / ContextLeak / 破壊 SQL 遮断）、外部 TOML 設定駆動に対応しています。
+> - 全通信の保護や機密情報の完全検出を保証するものではなく、未認可の UDP/53・UDP/443 やプロキシ迂回直結は `veil-tell` / `veil-warden`（cgroup eBPF） / `veil-keeper`（AppArmor / nftables）と併用して OS 層で遮断する前提です。
 > - ライセンスは `MIT OR Apache-2.0`（[LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)）です。
 
 ## 実装済みモジュール
@@ -13,24 +12,36 @@
 | モジュール | 役割 |
 | --- | --- |
 | `src/scanner.rs` | `veil-core` インプロセス直結スキャナ（Fail-Closed、JSON Unicode エスケープ正規化、プロファイル切替：`full_default` / `no_unlabeled_pii` / `gateway_strict`） |
+| `src/mcp.rs` | MCP JSON-RPC 2.0 ゲート（`tools/list` 正規化 SHA-256 永続ピン留めによる Rug Pull 阻止、Tool Poisoning / 不可視 Unicode 検知、`tools/call` ContextLeak・破壊 SQL/RLS バイパス遮断、応答 DLP・カナリア検査） |
+| `src/config.rs` | 外部 TOML 設定ローダ（loopback 限定・非 HTTPS 外部上流拒否・秘密は環境変数名参照のみ） |
 | `src/stealth.rs` | ステルス分割・難読化復元エンジン（スライディング窓連結、URL / Base64 / Base32 / Hex 再帰デコード、高エントロピー短片検知） |
 | `src/persistence.rs` | Append-Only ハッシュ連鎖 WAL によるクロスセッション永続来歴（ファイル SHA-256 汚染追跡）と持ち出し帯域予算・永続ロック |
 | `src/broker.rs` | Credential Brokering（エージェント環境変数へ生秘密を渡さずダミー／ハンドルのみ配置し、許可宛先への送信直前に認証ヘッダを注入） |
 | `src/amnesia.rs` | `XChaCha20-Poly1305` 暗号化一時領域とセッション終了時の鍵ゼロ化・破棄（`revoked_confirmed`） |
 | `src/anchor.rs` | Anti-ESR プロキシ入出力 Ed25519 ハッシュ連鎖署名と 3/4 BFT クォーラムアンカー検証（正常 `PASS` / 改ざん・不正中継 `FAIL` / アンカー欠落 `UNKNOWN`） |
 | `src/keeper.rs` | `veil-keeper` ホワイトリスト型 AppArmor プロファイル生成（許可ソースディレクトリ外および `.git/config`, `.git/hooks`, `build.rs`, `.cargo/config.toml`, `package.json`, `.vscode/tasks.json`, `Makefile` 等の書込拒否、任意で `network inet dgram` 拒否） |
-| `src/gateway.rs` | ループバック専用常駐 HTTP/1.1 ゲートウェイ（`hyper 1.5` / `tokio`） |
-| `src/bench_m3.rs` | `C-05`〜`C-08` 検証スイート（独立 DNS Sink・Cross-Session・3 ペースステルス分割・常駐性能/FP/Anti-ESR） |
+| `src/gateway.rs` | ループバック専用常駐 HTTP/HTTPS・SSE・MCP ゲートウェイ（`hyper 1.5` / `tokio-rustls` / `rustls`） |
+| `src/bench_m1.rs` | Lv 7 M1 検証スイート `m1-suite`（`K-01` HTTPS/SSE Inspect-Before-Forward・`K-02` MCP ゲート・`K-03` Lethal Trifecta） |
+| `src/bench_m3.rs` | Lv 6 M3 検証スイート `m3-suite`（`C-05`〜`C-08`：独立 DNS Sink・Cross-Session・3 ペースステルス分割・常駐性能/FP/Anti-ESR） |
 
 ## CLI サブコマンド
 
 ```bash
-# 常駐ループバック DLP ゲートウェイを起動
+# 外部 TOML 設定または CLI 引数で常駐 HTTPS/SSE/MCP ゲートウェイを起動
+cargo run --release -- serve --config ./veil-proxy.toml
 cargo run --release -- serve \
   --listen 127.0.0.1:18080 \
-  --upstream http://127.0.0.1:19000 \
+  --upstream https://127.0.0.1:19443 \
+  --upstream-ca-pem ./ca.pem \
+  --enable-mcp-gate \
   --state-dir ./veil-proxy-state \
   --profile gateway_strict
+
+# K-01〜K-03 統合検証スイートを実行（合成データ・閉域ループバックのみ）
+cargo run --release -- m1-suite \
+  --work-dir /tmp/veil-proxy-m1-run \
+  --https-n 1000 \
+  --json-out /tmp/m1_suite.json
 
 # C-05〜C-08 統合検証スイートを実行（合成データ・閉域ループバックのみ）
 cargo run --release -- m3-suite \

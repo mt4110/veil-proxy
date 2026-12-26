@@ -1,14 +1,18 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use veil_proxy::anchor::AntiEsrChain;
+use veil_proxy::bench_m1::run_m1_suite;
 use veil_proxy::bench_m3::{run_m3_suite, send_base32_dns_exfil, IndependentDnsSink};
 use veil_proxy::broker::{BrokerEntry, CredentialBroker};
-use veil_proxy::gateway::{spawn_gateway, GatewayConfig, GatewayState};
+use veil_proxy::config::ProxyConfigFile;
+use veil_proxy::gateway::{spawn_gateway, GatewayConfig, GatewayState, UpstreamTlsConfig};
 use veil_proxy::keeper::render_whitelist_profile;
+use veil_proxy::mcp::{McpGate, McpGateConfig};
 use veil_proxy::persistence::{BudgetPolicy, PersistentStateStore};
 use veil_proxy::scanner::{
     RuleProfile, ScannerEngine, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH,
@@ -18,7 +22,7 @@ use veil_proxy::scanner::{
 #[derive(Parser)]
 #[command(
     name = "veil-proxy",
-    about = "Resident pure-Rust DLP proxy with cross-session taint/budget tracking, stealth split reconstruction, credential brokering, veil-amnesia, and Anti-ESR BFT anchoring"
+    about = "Resident pure-Rust HTTPS/SSE/MCP DLP proxy with cross-session taint/budget tracking, stealth split reconstruction, credential brokering, veil-amnesia, and Anti-ESR BFT anchoring"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,12 +31,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run resident loopback-only HTTP/1.1 DLP gateway
+    /// Run resident loopback-only HTTPS/SSE/MCP DLP gateway
     Serve {
+        /// Optional external TOML configuration file (overrides CLI flags)
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:18080")]
         listen: SocketAddr,
         #[arg(long)]
-        upstream: String,
+        upstream: Option<String>,
         #[arg(long, default_value = "./veil-proxy-state")]
         state_dir: PathBuf,
         #[arg(long, default_value = "gateway_strict")]
@@ -45,8 +52,27 @@ enum Commands {
         broker_handle: Option<String>,
         #[arg(long)]
         broker_secret_env: Option<String>,
+        /// Optional custom CA PEM file for verifying private HTTPS upstreams
+        #[arg(long)]
+        upstream_ca_pem: Option<PathBuf>,
+        /// Enable MCP JSON-RPC security gate (tools/list SHA-256 pinning, Tool Poisoning, ContextLeak, Destructive SQL)
+        #[arg(long, default_value_t = false)]
+        enable_mcp_gate: bool,
+        #[arg(long)]
+        mcp_pin_store: Option<PathBuf>,
+        #[arg(long, default_value_t = true)]
+        inspect_responses: bool,
     },
-    /// Execute M3 verification suite (C-05..C-08) with independent oracles
+    /// Execute Lv 7 M1 verification suite (K-01..K-03: HTTPS/SSE, MCP gate, Lethal Trifecta)
+    M1Suite {
+        #[arg(long, default_value = "/tmp/veil-proxy-m1-run")]
+        work_dir: PathBuf,
+        #[arg(long, default_value_t = 200)]
+        https_n: usize,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// Execute Lv 6 M3 verification suite (C-05..C-08) with independent oracles
     M3Suite {
         #[arg(long, default_value = "/tmp/veil-proxy-m3-run")]
         work_dir: PathBuf,
@@ -100,6 +126,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Serve {
+            config,
             listen,
             upstream,
             state_dir,
@@ -108,50 +135,116 @@ async fn main() -> Result<()> {
             workload_id,
             broker_handle,
             broker_secret_env,
+            upstream_ca_pem,
+            enable_mcp_gate,
+            mcp_pin_store,
+            inspect_responses,
         } => {
-            let rule_profile = match profile.as_str() {
-                "full_default" => RuleProfile::FullDefault,
-                _ => RuleProfile::GatewayStrict,
-            };
-            let scanner = ScannerEngine::new(
-                rule_profile,
-                DEFAULT_MAX_BODY_BYTES,
-                DEFAULT_MAX_JSON_DEPTH,
-                Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
-            )?;
-            let store = PersistentStateStore::open(&state_dir, BudgetPolicy::default())?;
-            let mut broker = CredentialBroker::new();
-            if let (Some(handle), Some(env_name)) = (broker_handle, broker_secret_env) {
-                if let Ok(secret) = std::env::var(&env_name) {
-                    broker.register_credential(BrokerEntry::new(
-                        handle,
-                        "authorization",
-                        "Bearer ",
-                        secret,
-                        upstream.clone(),
-                    ));
+            let state = if let Some(cfg_path) = config {
+                let file_cfg = ProxyConfigFile::load_from_path(&cfg_path)?;
+                let (gw_cfg, mcp_cfg, broker) = file_cfg.into_runtime_parts()?;
+                let scanner = ScannerEngine::new(
+                    file_cfg.dlp.profile,
+                    file_cfg.dlp.max_body_bytes,
+                    file_cfg.dlp.max_json_depth,
+                    Duration::from_millis(file_cfg.dlp.scan_timeout_ms),
+                )?;
+                let store = PersistentStateStore::open(
+                    &file_cfg.persistence.state_dir,
+                    BudgetPolicy::default(),
+                )?;
+                let chain = AntiEsrChain::new("0".repeat(64))?;
+                let mcp_gate = if mcp_cfg.enabled {
+                    Some(Arc::new(McpGate::open(mcp_cfg)?))
+                } else {
+                    None
+                };
+                GatewayState::with_mcp_gate(gw_cfg, scanner, broker, store, chain, mcp_gate)?
+            } else {
+                let upstream = upstream.ok_or_else(|| {
+                    anyhow!("--upstream is required when --config is not provided")
+                })?;
+                let rule_profile = match profile.as_str() {
+                    "full_default" => RuleProfile::FullDefault,
+                    "no_unlabeled_pii" => RuleProfile::NoUnlabeledPii,
+                    _ => RuleProfile::GatewayStrict,
+                };
+                let scanner = ScannerEngine::new(
+                    rule_profile,
+                    DEFAULT_MAX_BODY_BYTES,
+                    DEFAULT_MAX_JSON_DEPTH,
+                    Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
+                )?;
+                let store = PersistentStateStore::open(&state_dir, BudgetPolicy::default())?;
+                let mut broker = CredentialBroker::new();
+                if let (Some(handle), Some(env_name)) = (broker_handle, broker_secret_env) {
+                    if let Ok(secret) = std::env::var(&env_name) {
+                        broker.register_credential(BrokerEntry::new(
+                            handle,
+                            "authorization",
+                            "Bearer ",
+                            secret,
+                            upstream.clone(),
+                        ));
+                    }
                 }
-            }
-            let chain = AntiEsrChain::new("0".repeat(64))?;
-            let state = GatewayState::new(
-                GatewayConfig {
-                    listen_addr: listen,
-                    upstream_base_url: upstream.clone(),
-                    upstream_id: upstream,
-                    local_auth_token,
-                    require_json: true,
-                    enable_stealth_and_budget: true,
-                    workload_id,
-                },
-                scanner,
-                broker,
-                store,
-                chain,
-            );
+                let custom_ca_pem = match upstream_ca_pem {
+                    Some(path) => Some(fs::read(&path)?),
+                    None => None,
+                };
+                let mcp_gate = if enable_mcp_gate {
+                    let pin_path = mcp_pin_store.or_else(|| Some(state_dir.join("mcp-pins.json")));
+                    Some(Arc::new(McpGate::open(McpGateConfig {
+                        enabled: true,
+                        pin_store_path: pin_path,
+                        ..Default::default()
+                    })?))
+                } else {
+                    None
+                };
+                let chain = AntiEsrChain::new("0".repeat(64))?;
+                GatewayState::with_mcp_gate(
+                    GatewayConfig {
+                        listen_addr: listen,
+                        upstream_base_url: upstream.clone(),
+                        upstream_id: upstream,
+                        local_auth_token,
+                        require_json: true,
+                        enable_stealth_and_budget: true,
+                        workload_id,
+                        inspect_responses,
+                        tls: UpstreamTlsConfig {
+                            custom_ca_pem,
+                            ..Default::default()
+                        },
+                    },
+                    scanner,
+                    broker,
+                    store,
+                    chain,
+                    mcp_gate,
+                )?
+            };
             let gw = spawn_gateway(state).await?;
             eprintln!("veil-proxy listening on http://{}", gw.addr);
             tokio::signal::ctrl_c().await?;
             gw.shutdown().await;
+        }
+        Commands::M1Suite {
+            work_dir,
+            https_n,
+            json_out,
+        } => {
+            if work_dir.exists() && work_dir.starts_with("/tmp") {
+                let _ = fs::remove_dir_all(&work_dir);
+            }
+            fs::create_dir_all(&work_dir)?;
+            let report = run_m1_suite(&work_dir, https_n).await?;
+            let json = serde_json::to_string_pretty(&report)?;
+            if let Some(out) = json_out {
+                fs::write(&out, &json)?;
+            }
+            println!("{json}");
         }
         Commands::M3Suite {
             work_dir,

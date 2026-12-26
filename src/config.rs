@@ -1,0 +1,369 @@
+//! External TOML configuration loader for production drop-in operation (`veil-proxy serve --config`).
+//!
+//! Security contract:
+//! - Loopback-only listen address is enforced.
+//! - Upstream URL must be fixed `https://` (or loopback `http://` only when explicitly permitted).
+//! - Userinfo (`user:pass@host`) in upstream URL is rejected.
+//! - Brokered secrets are loaded strictly by environment variable name (`secret_env`) — never
+//!   stored as plaintext in the TOML file and never echoed in validation errors.
+
+use crate::broker::{BrokerEntry, CredentialBroker};
+use crate::gateway::{GatewayConfig, UpstreamTlsConfig};
+use crate::mcp::{McpGateConfig, DEFAULT_MAX_TOOL_ARGS_BYTES};
+use crate::scanner::{
+    RuleProfile, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH, DEFAULT_SCAN_TIMEOUT_MS,
+};
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProxyConfigFile {
+    pub server: ServerSection,
+    pub upstream: UpstreamSection,
+    #[serde(default)]
+    pub dlp: DlpSection,
+    #[serde(default)]
+    pub mcp: McpSection,
+    #[serde(default)]
+    pub persistence: PersistenceSection,
+    #[serde(default)]
+    pub broker: Vec<BrokerSectionEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerSection {
+    pub listen_addr: SocketAddr,
+    pub local_auth_token_env: Option<String>,
+    #[serde(default = "default_workload_id")]
+    pub workload_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpstreamSection {
+    pub base_url: String,
+    pub id: Option<String>,
+    pub ca_cert_pem_path: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_insecure_http_loopback: bool,
+    #[serde(default = "default_true")]
+    pub reject_redirects: bool,
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DlpSection {
+    #[serde(default = "default_profile")]
+    pub profile: RuleProfile,
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default = "default_max_json_depth")]
+    pub max_json_depth: usize,
+    #[serde(default = "default_scan_timeout_ms")]
+    pub scan_timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub require_json: bool,
+    #[serde(default = "default_true")]
+    pub inspect_responses: bool,
+}
+
+impl Default for DlpSection {
+    fn default() -> Self {
+        Self {
+            profile: RuleProfile::GatewayStrict,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_json_depth: DEFAULT_MAX_JSON_DEPTH,
+            scan_timeout_ms: DEFAULT_SCAN_TIMEOUT_MS,
+            require_json: true,
+            inspect_responses: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpSection {
+    #[serde(default)]
+    pub enabled: bool,
+    pub pin_store_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub block_tool_poisoning: bool,
+    #[serde(default = "default_true")]
+    pub block_context_leak: bool,
+    #[serde(default = "default_true")]
+    pub block_destructive_sql: bool,
+    #[serde(default)]
+    pub lock_new_tools_after_pin: bool,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default = "default_max_tool_args_bytes")]
+    pub max_tool_args_bytes: usize,
+}
+
+impl Default for McpSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pin_store_path: None,
+            block_tool_poisoning: true,
+            block_context_leak: true,
+            block_destructive_sql: true,
+            lock_new_tools_after_pin: false,
+            allowed_tools: Vec::new(),
+            max_tool_args_bytes: DEFAULT_MAX_TOOL_ARGS_BYTES,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistenceSection {
+    #[serde(default = "default_state_dir")]
+    pub state_dir: PathBuf,
+    #[serde(default = "default_true")]
+    pub enable_stealth_and_budget: bool,
+}
+
+impl Default for PersistenceSection {
+    fn default() -> Self {
+        Self {
+            state_dir: PathBuf::from("./veil-proxy-state"),
+            enable_stealth_and_budget: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrokerSectionEntry {
+    pub handle: String,
+    #[serde(default = "default_auth_header")]
+    pub header_name: String,
+    #[serde(default = "default_bearer_prefix")]
+    pub header_prefix: String,
+    /// Name of the environment variable holding the real secret (never inline plaintext).
+    pub secret_env: String,
+    pub allowed_upstream: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_workload_id() -> String {
+    "default-workload".to_string()
+}
+fn default_profile() -> RuleProfile {
+    RuleProfile::GatewayStrict
+}
+fn default_max_body_bytes() -> usize {
+    DEFAULT_MAX_BODY_BYTES
+}
+fn default_max_json_depth() -> usize {
+    DEFAULT_MAX_JSON_DEPTH
+}
+fn default_scan_timeout_ms() -> u64 {
+    DEFAULT_SCAN_TIMEOUT_MS
+}
+fn default_max_tool_args_bytes() -> usize {
+    DEFAULT_MAX_TOOL_ARGS_BYTES
+}
+fn default_connect_timeout_ms() -> u64 {
+    5_000
+}
+fn default_request_timeout_ms() -> u64 {
+    30_000
+}
+fn default_state_dir() -> PathBuf {
+    PathBuf::from("./veil-proxy-state")
+}
+fn default_auth_header() -> String {
+    "authorization".to_string()
+}
+fn default_bearer_prefix() -> String {
+    "Bearer ".to_string()
+}
+
+impl ProxyConfigFile {
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| anyhow!("failed to read config {}: {e}", path.display()))?;
+        Self::parse_toml(&raw)
+    }
+
+    pub fn parse_toml(raw: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(raw).map_err(|_| anyhow!("invalid TOML config syntax"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.server.listen_addr.ip().is_loopback() {
+            return Err(anyhow!(
+                "refusing non-loopback listen_addr {}",
+                self.server.listen_addr
+            ));
+        }
+        validate_upstream_url(
+            &self.upstream.base_url,
+            self.upstream.allow_insecure_http_loopback,
+        )?;
+        if self.dlp.max_body_bytes == 0 || self.dlp.max_json_depth == 0 {
+            return Err(anyhow!("dlp limits must be positive"));
+        }
+        Ok(())
+    }
+
+    pub fn into_runtime_parts(&self) -> Result<(GatewayConfig, McpGateConfig, CredentialBroker)> {
+        self.validate()?;
+        let upstream_id = self
+            .upstream
+            .id
+            .clone()
+            .unwrap_or_else(|| self.upstream.base_url.clone());
+
+        let local_auth_token = match &self.server.local_auth_token_env {
+            Some(env_name) => {
+                let val = std::env::var(env_name).map_err(|_| {
+                    anyhow!("required local_auth_token_env `{env_name}` is not set")
+                })?;
+                if val.is_empty() {
+                    return Err(anyhow!(
+                        "required local_auth_token_env `{env_name}` is empty"
+                    ));
+                }
+                Some(val)
+            }
+            None => None,
+        };
+
+        let custom_ca_pem =
+            match &self.upstream.ca_cert_pem_path {
+                Some(path) => Some(fs::read(path).map_err(|e| {
+                    anyhow!("failed to read upstream CA PEM {}: {e}", path.display())
+                })?),
+                None => None,
+            };
+
+        let mut broker = CredentialBroker::new();
+        for entry in &self.broker {
+            if let Ok(secret) = std::env::var(&entry.secret_env) {
+                if !secret.is_empty() {
+                    broker.register_credential(BrokerEntry::new(
+                        entry.handle.clone(),
+                        entry.header_name.clone(),
+                        entry.header_prefix.clone(),
+                        secret,
+                        entry
+                            .allowed_upstream
+                            .clone()
+                            .unwrap_or_else(|| upstream_id.clone()),
+                    ));
+                }
+            }
+        }
+
+        let gw_cfg = GatewayConfig {
+            listen_addr: self.server.listen_addr,
+            upstream_base_url: self.upstream.base_url.trim_end_matches('/').to_string(),
+            upstream_id,
+            local_auth_token,
+            require_json: self.dlp.require_json,
+            enable_stealth_and_budget: self.persistence.enable_stealth_and_budget,
+            workload_id: self.server.workload_id.clone(),
+            inspect_responses: self.dlp.inspect_responses,
+            tls: UpstreamTlsConfig {
+                custom_ca_pem,
+                reject_redirects: self.upstream.reject_redirects,
+                connect_timeout: Duration::from_millis(self.upstream.connect_timeout_ms),
+                request_timeout: Duration::from_millis(self.upstream.request_timeout_ms),
+            },
+        };
+
+        let mcp_cfg = McpGateConfig {
+            enabled: self.mcp.enabled,
+            pin_store_path: self
+                .mcp
+                .pin_store_path
+                .clone()
+                .or_else(|| Some(self.persistence.state_dir.join("mcp-pins.json"))),
+            block_tool_poisoning: self.mcp.block_tool_poisoning,
+            block_context_leak: self.mcp.block_context_leak,
+            block_destructive_sql: self.mcp.block_destructive_sql,
+            inspect_responses: self.dlp.inspect_responses,
+            lock_new_tools_after_pin: self.mcp.lock_new_tools_after_pin,
+            allowed_tools: self.mcp.allowed_tools.clone(),
+            max_tool_args_bytes: self.mcp.max_tool_args_bytes,
+        };
+
+        Ok((gw_cfg, mcp_cfg, broker))
+    }
+}
+
+pub fn validate_upstream_url(url: &str, allow_insecure_http_loopback: bool) -> Result<()> {
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|_| anyhow!("invalid upstream_base_url"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| anyhow!("upstream_base_url missing scheme"))?;
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow!("upstream_base_url missing authority"))?;
+    if authority.as_str().contains('@') {
+        return Err(anyhow!("upstream_base_url must not contain userinfo"));
+    }
+    let host = authority.host();
+    match scheme {
+        "https" => Ok(()),
+        "http" => {
+            let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]";
+            if allow_insecure_http_loopback && is_loopback {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "plaintext http upstream rejected (set allow_insecure_http_loopback = true for loopback only)"
+                ))
+            }
+        }
+        other => Err(anyhow!("unsupported upstream scheme `{other}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_loopback_bind_and_plaintext_remote_upstream() {
+        let bad_bind = r#"
+[server]
+listen_addr = "0.0.0.0:18080"
+[upstream]
+base_url = "https://api.example.invalid"
+"#;
+        assert!(ProxyConfigFile::parse_toml(bad_bind).is_err());
+
+        let bad_http = r#"
+[server]
+listen_addr = "127.0.0.1:18080"
+[upstream]
+base_url = "http://api.example.invalid"
+allow_insecure_http_loopback = true
+"#;
+        assert!(ProxyConfigFile::parse_toml(bad_http).is_err());
+
+        let good_https = r#"
+[server]
+listen_addr = "127.0.0.1:18080"
+[upstream]
+base_url = "https://127.0.0.1:19443"
+[mcp]
+enabled = true
+"#;
+        let parsed = ProxyConfigFile::parse_toml(good_https).unwrap();
+        assert!(parsed.mcp.enabled);
+    }
+}
