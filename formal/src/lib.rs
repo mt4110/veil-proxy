@@ -874,7 +874,8 @@ mod kani_proofs {
 
 /// Direct production helper: rejects cloud metadata / IMDS endpoints (`R-04`, `H-5`).
 pub fn is_imds_or_metadata_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
+    let h = host.strip_prefix('[').unwrap_or(host);
+    let h = h.strip_suffix(']').unwrap_or(h);
     matches!(
         h,
         "169.254.169.254"
@@ -884,6 +885,17 @@ pub fn is_imds_or_metadata_host(host: &str) -> bool {
             | "metadata.goog"
             | "100.100.100.200"
     )
+}
+
+fn has_at_sign(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Direct production URL validator called by `veil-proxy::config::validate_upstream_url`.
@@ -897,7 +909,7 @@ pub fn validate_upstream_url_parts(
     if host.is_empty() {
         return Err("upstream_base_url missing host");
     }
-    if authority.as_bytes().contains(&b'@') {
+    if has_at_sign(authority.as_bytes()) {
         return Err("upstream_base_url must not contain userinfo");
     }
     if is_imds_or_metadata_host(host) {
@@ -964,6 +976,7 @@ mod direct_prod_kani_proofs {
     /// Direct Production Proof 14: `validate_upstream_url_parts` ALWAYS rejects IMDS hosts
     /// and userinfo `@`, regardless of scheme or `allow_insecure_http_loopback`.
     #[kani::proof]
+    #[kani::unwind(32)]
     fn proof_prod_upstream_url_blocks_imds_and_userinfo() {
         let allow_http_loopback: bool = kani::any();
         let scheme_idx: u8 = kani::any();
