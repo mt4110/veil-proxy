@@ -19,6 +19,7 @@ use veil_proxy::gateway::{
 };
 use veil_proxy::keeper::render_whitelist_profile;
 use veil_proxy::mcp::{McpGate, McpGateConfig};
+use veil_proxy::onboarding::{run_doctor, run_init, run_lv9_m2_suite, InitOptions};
 use veil_proxy::persistence::{BudgetPolicy, PersistentStateStore};
 use veil_proxy::scanner::{
     RuleProfile, ScannerEngine, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH,
@@ -107,6 +108,35 @@ enum Commands {
         duration_secs: u64,
         #[arg(long)]
         report_out: PathBuf,
+    },
+    /// Initialize a hardened veil-proxy workspace (config, keys, local CA, pinned AGENTS.md, deploy templates)
+    Init {
+        #[arg(long, default_value = "./veil-proxy-home")]
+        dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:18080")]
+        listen: SocketAddr,
+        #[arg(long, default_value = "https://api.openai.com")]
+        upstream: String,
+        #[arg(long, default_value = "default-agent")]
+        workload_id: String,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Run deterministic security & readiness diagnostics against a veil-proxy workspace
+    Doctor {
+        #[arg(long, default_value = "./veil-proxy-home")]
+        dir: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Execute Lv 9 M2 onboarding, doctor negative controls, SIEM (OTel/CEF) & /metrics suite (Q-03, Q-04)
+    Lv9M2Suite {
+        #[arg(long, default_value = "/tmp/veil-proxy-lv9-m2")]
+        work_dir: PathBuf,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Execute Lv 9 M1 hardening, 1M+ deterministic fuzzing, parser-differential & soak suite (Q-01, Q-02)
     Lv9M1Suite {
@@ -237,7 +267,14 @@ async fn main() -> Result<()> {
                 } else {
                     None
                 };
-                GatewayState::with_mcp_gate(gw_cfg, scanner, broker, store, chain, mcp_gate)?
+                let gw_state =
+                    GatewayState::with_mcp_gate(gw_cfg, scanner, broker, store, chain, mcp_gate)?;
+                if let Some(siem_path) = &file_cfg.telemetry.siem_log_path {
+                    gw_state
+                        .telemetry
+                        .add_file_sink(siem_path, file_cfg.telemetry.siem_format)?;
+                }
+                gw_state
             } else {
                 let upstream = upstream.ok_or_else(|| {
                     anyhow!("--upstream is required when --config is not provided")
@@ -362,6 +399,68 @@ async fn main() -> Result<()> {
             });
             fs::write(&report_out, serde_json::to_string_pretty(&rep)?)?;
             sink.shutdown().await;
+        }
+        Commands::Init {
+            dir,
+            listen,
+            upstream,
+            workload_id,
+            force,
+        } => {
+            let rep = run_init(&InitOptions {
+                dir,
+                listen_addr: listen,
+                upstream_url: upstream,
+                workload_id,
+                force,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::Doctor { dir, config, json } => {
+            let rep = run_doctor(&dir, config.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "veil-proxy doctor: {} (pass={}, warn={}, fail={})",
+                    if rep.healthy { "HEALTHY" } else { "UNHEALTHY" },
+                    rep.passed_count,
+                    rep.warn_count,
+                    rep.fail_count
+                );
+                for c in &rep.checks {
+                    println!("  [{:?}] {}: {}", c.status, c.id, c.detail);
+                    if let Some(rem) = &c.remediation {
+                        println!("         remediation: {rem}");
+                    }
+                }
+            }
+            if !rep.healthy {
+                return Err(anyhow!(
+                    "veil-proxy doctor reported {} failing check(s)",
+                    rep.fail_count
+                ));
+            }
+        }
+        Commands::Lv9M2Suite { work_dir, json_out } => {
+            if work_dir.exists() && work_dir.starts_with("/tmp") {
+                let _ = fs::remove_dir_all(&work_dir);
+            }
+            fs::create_dir_all(&work_dir)?;
+            let rep = run_lv9_m2_suite(&work_dir).await?;
+            let json = serde_json::to_string_pretty(&rep)?;
+            if let Some(out) = json_out {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out, &json)?;
+            }
+            println!("{json}");
+            if !rep.all_passed {
+                return Err(anyhow!(
+                    "Lv 9 M2 lv9-m2-suite failed one or more assertions"
+                ));
+            }
         }
         Commands::Lv9M1Suite {
             work_dir,

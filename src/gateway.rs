@@ -27,6 +27,7 @@ use crate::strict_json::{
     looks_like_json_container, parse_strict_json, validate_http_request_headers, StrictJsonError,
     MAX_STRICT_JSON_DEPTH,
 };
+use crate::telemetry::TelemetrySink;
 use anyhow::{anyhow, Result};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
@@ -142,6 +143,7 @@ pub struct GatewayState {
     pub capability_verifier: Option<Arc<CapabilityVerifier>>,
     pub declass_policy: Option<Arc<DeclassificationPolicy>>,
     pub pacer: Option<Arc<ConstantRatePacer>>,
+    pub telemetry: Arc<TelemetrySink>,
     tls_connector: Option<TlsConnector>,
     upstream_pool: Mutex<Vec<client_http1::SendRequest<Full<Bytes>>>>,
 }
@@ -224,6 +226,7 @@ impl GatewayState {
             capability_verifier,
             declass_policy,
             pacer,
+            telemetry: Arc::new(TelemetrySink::new()),
             tls_connector,
             upstream_pool: Mutex::new(Vec::new()),
         }))
@@ -345,6 +348,26 @@ async fn handle_request(
             r#"{"status":"ok","engine":"veil-proxy"}"#.to_string(),
             "allow",
         ));
+    }
+
+    // Prometheus metrics endpoint (loopback-only observability, Q-04)
+    if req.method() == Method::GET && req.uri().path() == "/metrics" {
+        let (wal_bytes, wal_compactions) = state
+            .store
+            .lock()
+            .map(|s| (s.wal_file_bytes(), s.compaction_count()))
+            .unwrap_or((0, 0));
+        let chain_seq = state.chain.lock().map(|c| c.total_seq()).unwrap_or(0);
+        let body = state
+            .telemetry
+            .render_prometheus(wal_bytes, wal_compactions, chain_seq);
+        let mut resp = Response::new(GatewayBody::Full(Full::new(Bytes::from(body))));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        );
+        return Ok(resp);
     }
 
     // Cross-Layer Kill-Switch Bus admin endpoint (strictly Ed25519-verified; never forwards upstream)
@@ -906,9 +929,22 @@ async fn handle_request(
     let seq = {
         let mut chain = state.chain.lock().unwrap();
         chain
-            .append(req_hash, resp_hash, DecisionKind::Allow, budget_snapshot)
+            .append(
+                req_hash.clone(),
+                resp_hash,
+                DecisionKind::Allow,
+                budget_snapshot,
+            )
             .seq
     };
+    state.telemetry.record_decision(
+        &state.config.workload_id,
+        DecisionKind::Allow,
+        status.as_u16(),
+        "allow",
+        &req_hash,
+        seq,
+    );
 
     let mut resp = Response::new(GatewayBody::Full(Full::new(Bytes::from(resp_buf))));
     *resp.status_mut() = status;
@@ -1210,9 +1246,30 @@ fn stream_sse_response(
         }
 
         let resp_hash = hex::encode(stream_hasher.finish().as_ref());
-        if let Ok(mut chain) = state.chain.lock() {
-            chain.append(req_hash, resp_hash, final_decision, budget_snapshot);
-        }
+        let seq = state
+            .chain
+            .lock()
+            .map(|mut c| {
+                c.append(req_hash.clone(), resp_hash, final_decision, budget_snapshot)
+                    .seq
+            })
+            .unwrap_or(0);
+        state.telemetry.record_decision(
+            &state.config.workload_id,
+            final_decision,
+            if matches!(final_decision, DecisionKind::Allow) {
+                status.as_u16()
+            } else {
+                StatusCode::FORBIDDEN.as_u16()
+            },
+            if matches!(final_decision, DecisionKind::Allow) {
+                "allow_sse_stream"
+            } else {
+                "sse_stream_aborted"
+            },
+            &req_hash,
+            seq,
+        );
     });
 
     let mut resp = Response::new(GatewayBody::Stream(rx));
@@ -1262,8 +1319,16 @@ fn record_and_deny_with_snapshot(
     let seq = state
         .chain
         .lock()
-        .map(|mut c| c.append(req_hash, resp_hash, decision, snap).seq)
+        .map(|mut c| c.append(req_hash.clone(), resp_hash, decision, snap).seq)
         .unwrap_or(0);
+    state.telemetry.record_decision(
+        &state.config.workload_id,
+        decision,
+        status.as_u16(),
+        &reason,
+        &req_hash,
+        seq,
+    );
 
     let body = serde_json::to_string(&DecisionErrorBody {
         blocked: true,
