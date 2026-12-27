@@ -16,6 +16,7 @@ pub use veil_formal_model as formal_model;
 pub mod gateway;
 pub mod keeper;
 pub mod lv12_soak;
+pub mod lv13_deception;
 pub mod mcp;
 pub mod memory_pin;
 pub mod onboarding;
