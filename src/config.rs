@@ -34,6 +34,8 @@ pub struct ProxyConfigFile {
     #[serde(default)]
     pub telemetry: TelemetrySection,
     #[serde(default)]
+    pub os_defense: OsDefenseSection,
+    #[serde(default)]
     pub broker: Vec<BrokerSectionEntry>,
 }
 
@@ -161,6 +163,36 @@ fn default_siem_format() -> SiemFormat {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OsDefenseSection {
+    pub policy_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub require_signed_policy: bool,
+    #[serde(default = "default_preferred_linux_backend")]
+    pub preferred_linux_backend: String,
+    #[serde(default = "default_aegis_mode")]
+    pub aegis_mode: String,
+}
+
+impl Default for OsDefenseSection {
+    fn default() -> Self {
+        Self {
+            policy_path: None,
+            require_signed_policy: true,
+            preferred_linux_backend: default_preferred_linux_backend(),
+            aegis_mode: default_aegis_mode(),
+        }
+    }
+}
+
+fn default_preferred_linux_backend() -> String {
+    "sandlock".to_string()
+}
+
+fn default_aegis_mode() -> String {
+    "audit_only_notify".to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BrokerSectionEntry {
     pub handle: String,
     #[serde(default = "default_auth_header")]
@@ -235,6 +267,20 @@ impl ProxyConfigFile {
         )?;
         if self.dlp.max_body_bytes == 0 || self.dlp.max_json_depth == 0 {
             return Err(anyhow!("dlp limits must be positive"));
+        }
+        match self.os_defense.preferred_linux_backend.as_str() {
+            "sandlock" | "ebpf_lsm" | "isolated" => {}
+            other => {
+                return Err(anyhow!(
+                    "unsupported os_defense.preferred_linux_backend `{other}`"
+                ));
+            }
+        }
+        match self.os_defense.aegis_mode.as_str() {
+            "audit_only_notify" | "enforce_pf_existing_anchor" => {}
+            other => {
+                return Err(anyhow!("unsupported os_defense.aegis_mode `{other}`"));
+            }
         }
         Ok(())
     }

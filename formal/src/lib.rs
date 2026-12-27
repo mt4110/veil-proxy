@@ -198,6 +198,7 @@ pub const FORMAL_HOOK_FILE_OPEN: u8 = 22;
 pub const FORMAL_HOOK_SOCKET_CONNECT: u8 = 23;
 
 /// Pure decision model mirroring `veil-warden-ebpf` double-buffered LSM hooks (`INV-10.3`).
+#[allow(clippy::too_many_arguments)]
 pub fn formal_lsm_double_buffer_verdict(
     prior_retval: i32,
     in_scope: bool,
@@ -309,6 +310,107 @@ pub fn formal_four_layer_killswitch(
         amnesia_zeroized: amnesia_hook_ok,
         all_layers_converged,
     }
+}
+
+/// Pure OS defense policy rotation gate (`INV-12.1`, `INV-12.5`):
+/// Prevents unsigned/expired/rollback rotations, enforcement downgrades (`Enforce -> Observe`),
+/// and shrinking of the denied sensitive-path bitmask.
+#[allow(clippy::too_many_arguments)]
+pub fn formal_os_policy_rotation_allowed(
+    old_version: u32,
+    old_enforce: bool,
+    old_denied_mask: u32,
+    new_version: u32,
+    new_sig_valid: bool,
+    new_signer_trusted: bool,
+    new_enforce: bool,
+    new_denied_mask: u32,
+    new_expires_at_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !new_sig_valid || !new_signer_trusted {
+        return false;
+    }
+    if now_ms > new_expires_at_ms {
+        return false;
+    }
+    if new_version <= old_version {
+        return false;
+    }
+    if old_enforce && !new_enforce {
+        return false;
+    }
+    if (old_denied_mask & !new_denied_mask) != 0 {
+        return false;
+    }
+    true
+}
+
+/// Pure Aegis NOTIFY observation & PF Kill-Switch bridge step (`INV-12.5`):
+/// Guarantees irreversible gap latching across heartbeats and strict zero-PF in `audit_only_notify`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormalAegisState {
+    pub has_prev_seq: bool,
+    pub prev_seq: u64,
+    pub gaps_latched: bool,
+    pub observing: bool,
+}
+
+impl FormalAegisState {
+    pub fn initial() -> Self {
+        Self {
+            has_prev_seq: false,
+            prev_seq: 0,
+            gaps_latched: false,
+            observing: false,
+        }
+    }
+
+    pub fn ingest_notify(self, seq_num: u64, queue_dropped: u64) -> Self {
+        let seq_gap = self.has_prev_seq && seq_num > self.prev_seq.saturating_add(1);
+        let gaps_latched = self.gaps_latched || seq_gap || queue_dropped > 0;
+        Self {
+            has_prev_seq: true,
+            prev_seq: seq_num,
+            gaps_latched,
+            observing: !gaps_latched,
+        }
+    }
+
+    pub fn ingest_heartbeat(self) -> Self {
+        Self {
+            observing: !self.gaps_latched,
+            ..self
+        }
+    }
+}
+
+pub fn formal_aegis_pf_dispatched(
+    audit_only_notify: bool,
+    ks_sig_valid: bool,
+    ks_signer_trusted: bool,
+) -> bool {
+    !audit_only_notify && ks_sig_valid && ks_signer_trusted
+}
+
+/// Pure release supply-chain admission gate (`INV-12.2`, `INV-12.5`):
+/// Fail-closed unless every supply-chain invariant holds simultaneously.
+pub fn formal_release_artifact_admit(
+    actions_sha_pinned: bool,
+    sha256_matches: bool,
+    slsa_attestation_valid: bool,
+    cosign_sigstore_valid: bool,
+    deny_advisories_zero: bool,
+    osv_vulns_zero: bool,
+    quorum_valid_sigs: u8,
+) -> bool {
+    actions_sha_pinned
+        && sha256_matches
+        && slsa_attestation_valid
+        && cosign_sigstore_valid
+        && deny_advisories_zero
+        && osv_vulns_zero
+        && quorum_valid_sigs >= 3
 }
 
 #[cfg(kani)]
@@ -559,6 +661,97 @@ mod kani_proofs {
             );
         }
     }
+
+    #[kani::proof]
+    fn proof_os_policy_rotation_monotonic_no_downgrade() {
+        let old_version: u32 = kani::any();
+        let old_enforce: bool = kani::any();
+        let old_denied_mask: u32 = kani::any();
+        let new_version: u32 = kani::any();
+        let new_sig_valid: bool = kani::any();
+        let new_signer_trusted: bool = kani::any();
+        let new_enforce: bool = kani::any();
+        let new_denied_mask: u32 = kani::any();
+        let new_expires_at_ms: u64 = kani::any();
+        let now_ms: u64 = kani::any();
+
+        let ok = formal_os_policy_rotation_allowed(
+            old_version,
+            old_enforce,
+            old_denied_mask,
+            new_version,
+            new_sig_valid,
+            new_signer_trusted,
+            new_enforce,
+            new_denied_mask,
+            new_expires_at_ms,
+            now_ms,
+        );
+
+        if ok {
+            assert!(new_sig_valid && new_signer_trusted);
+            assert!(now_ms <= new_expires_at_ms);
+            assert!(new_version > old_version);
+            assert!(!old_enforce || new_enforce);
+            assert_eq!(old_denied_mask & !new_denied_mask, 0);
+        }
+        if !new_sig_valid
+            || !new_signer_trusted
+            || now_ms > new_expires_at_ms
+            || new_version <= old_version
+            || (old_enforce && !new_enforce)
+            || (old_denied_mask & !new_denied_mask) != 0
+        {
+            assert!(!ok);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_aegis_notify_gap_latch_irreversible() {
+        let s1: u64 = kani::any();
+        let d1: u64 = kani::any();
+        let s2: u64 = kani::any();
+        let d2: u64 = kani::any();
+        let audit_only: bool = kani::any();
+        let ks_sig: bool = kani::any();
+        let ks_trusted: bool = kani::any();
+
+        let st1 = FormalAegisState::initial().ingest_notify(s1, d1);
+        let st2 = st1.ingest_notify(s2, d2);
+        let st3 = st2.ingest_heartbeat();
+
+        let expected_gap = d1 > 0 || d2 > 0 || s2 > s1.saturating_add(1);
+        assert_eq!(st3.gaps_latched, expected_gap);
+        if expected_gap {
+            assert!(!st3.observing);
+        }
+
+        let pf = formal_aegis_pf_dispatched(audit_only, ks_sig, ks_trusted);
+        if audit_only || !ks_sig || !ks_trusted {
+            assert!(!pf);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_release_supply_chain_fail_closed_pinning() {
+        let sha_pin: bool = kani::any();
+        let hash_ok: bool = kani::any();
+        let slsa_ok: bool = kani::any();
+        let cosign_ok: bool = kani::any();
+        let deny_ok: bool = kani::any();
+        let osv_ok: bool = kani::any();
+        let quorum: u8 = kani::any();
+
+        let admit = formal_release_artifact_admit(
+            sha_pin, hash_ok, slsa_ok, cosign_ok, deny_ok, osv_ok, quorum,
+        );
+        if !sha_pin || !hash_ok || !slsa_ok || !cosign_ok || !deny_ok || !osv_ok || quorum < 3 {
+            assert!(!admit);
+        }
+        if admit {
+            assert!(sha_pin && hash_ok && slsa_ok && cosign_ok && deny_ok && osv_ok && quorum >= 3);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -583,5 +776,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lv12_formal_models_unit_checks() {
+        assert!(formal_os_policy_rotation_allowed(
+            1, true, 0b101, 2, true, true, true, 0b111, 2000, 1000
+        ));
+        assert!(!formal_os_policy_rotation_allowed(
+            1, true, 0b101, 2, true, true, false, 0b111, 2000, 1000
+        ));
+        assert!(!formal_os_policy_rotation_allowed(
+            1, true, 0b101, 2, true, true, true, 0b001, 2000, 1000
+        ));
+
+        let st = FormalAegisState::initial()
+            .ingest_notify(1, 0)
+            .ingest_notify(4, 0)
+            .ingest_heartbeat();
+        assert!(st.gaps_latched && !st.observing);
+        assert!(!formal_aegis_pf_dispatched(true, true, true));
+        assert!(formal_aegis_pf_dispatched(false, true, true));
+
+        assert!(formal_release_artifact_admit(
+            true, true, true, true, true, true, 3
+        ));
+        assert!(!formal_release_artifact_admit(
+            false, true, true, true, true, true, 4
+        ));
+        assert!(!formal_release_artifact_admit(
+            true, true, true, true, true, true, 2
+        ));
     }
 }
