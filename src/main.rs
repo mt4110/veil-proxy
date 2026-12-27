@@ -35,10 +35,17 @@ use veil_proxy::scanner::{
 };
 use veil_proxy::vsock::{run_vsock_bridge, run_vsock_guest_probe, VMADDR_CID_HOST};
 
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("VEIL_BUILD_GIT_SHA"),
+    ")"
+);
+
 #[derive(Parser)]
 #[command(
     name = "veil-proxy",
-    version,
+    version = VERSION,
     about = "Resident pure-Rust HTTPS/SSE/MCP DLP proxy with cross-session taint/budget tracking, stealth split reconstruction, credential brokering, veil-amnesia, and Anti-ESR BFT anchoring"
 )]
 struct Cli {
