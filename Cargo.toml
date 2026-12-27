@@ -30,6 +30,7 @@ toml = "0.8"
 veil-config = { git = "https://github.com/mt4110/veil-rs.git", rev = "b452e3b" }
 veil-core = { git = "https://github.com/mt4110/veil-rs.git", rev = "b452e3b" }
 veil-formal-model = { path = "formal" }
+veil-presign = { git = "https://github.com/mt4110/veil-presign.git", tag = "v0.1.0", default-features = false }
 webpki-roots = "1"
 zeroize = { version = "1.8", features = ["derive"] }
 

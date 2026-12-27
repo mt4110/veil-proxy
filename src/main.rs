@@ -315,33 +315,14 @@ async fn main() -> Result<()> {
             mcp_pin_store,
             inspect_responses,
         } => {
-            let state = if let Some(cfg_path) = config {
+            let (state, live_runtime) = if let Some(cfg_path) = config {
                 let file_cfg = ProxyConfigFile::load_from_path(&cfg_path)?;
-                let (gw_cfg, mcp_cfg, broker) = file_cfg.into_runtime_parts()?;
-                let scanner = ScannerEngine::new(
-                    file_cfg.dlp.profile,
-                    file_cfg.dlp.max_body_bytes,
-                    file_cfg.dlp.max_json_depth,
-                    Duration::from_millis(file_cfg.dlp.scan_timeout_ms),
-                )?;
-                let store = PersistentStateStore::open(
-                    &file_cfg.persistence.state_dir,
-                    BudgetPolicy::default(),
-                )?;
-                let chain = AntiEsrChain::new("0".repeat(64))?;
-                let mcp_gate = if mcp_cfg.enabled {
-                    Some(Arc::new(McpGate::open(mcp_cfg)?))
-                } else {
-                    None
-                };
-                let gw_state =
-                    GatewayState::with_mcp_gate(gw_cfg, scanner, broker, store, chain, mcp_gate)?;
-                if let Some(siem_path) = &file_cfg.telemetry.siem_log_path {
-                    gw_state
-                        .telemetry
-                        .add_file_sink(siem_path, file_cfg.telemetry.siem_format)?;
-                }
-                gw_state
+                let base_dir = cfg_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let (gw_state, rt) =
+                    veil_proxy::serve_runtime::build_live_serve_gateway(&file_cfg, base_dir)?;
+                (gw_state, Some(rt))
             } else {
                 let upstream = upstream.ok_or_else(|| {
                     anyhow!("--upstream is required when --config is not provided")
@@ -385,7 +366,10 @@ async fn main() -> Result<()> {
                     None
                 };
                 let chain = AntiEsrChain::new("0".repeat(64))?;
-                GatewayState::with_mcp_gate(
+                let fabric = Arc::new(veil_proxy::fabric::FabricController::new(
+                    std::collections::BTreeMap::new(),
+                ));
+                let gw_state = GatewayState::with_full_fabric(
                     GatewayConfig {
                         listen_addr: listen,
                         upstream_base_url: upstream.clone(),
@@ -405,11 +389,19 @@ async fn main() -> Result<()> {
                     store,
                     chain,
                     mcp_gate,
-                )?
+                    Some(fabric),
+                    None,
+                    None,
+                    None,
+                )?;
+                (gw_state, None)
             };
             let gw = spawn_gateway(state).await?;
             eprintln!("veil-proxy listening on http://{}", gw.addr);
             tokio::signal::ctrl_c().await?;
+            if let Some(rt) = live_runtime {
+                rt.shutdown().await;
+            }
             gw.shutdown().await;
         }
         Commands::ExecManifestSuite {

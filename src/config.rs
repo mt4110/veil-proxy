@@ -171,6 +171,26 @@ pub struct OsDefenseSection {
     pub preferred_linux_backend: String,
     #[serde(default = "default_aegis_mode")]
     pub aegis_mode: String,
+    #[serde(default)]
+    pub owner_public_key_path: Option<PathBuf>,
+    #[serde(default)]
+    pub policy_pin_manifest_path: Option<PathBuf>,
+    #[serde(default)]
+    pub agents_md_path: Option<PathBuf>,
+    #[serde(default)]
+    pub presign_manifest_path: Option<PathBuf>,
+    #[serde(default)]
+    pub presign_public_key_path: Option<PathBuf>,
+    #[serde(default = "default_presign_min_epoch")]
+    pub presign_min_epoch: u64,
+    #[serde(default)]
+    pub lure_evidence_jsonl_path: Option<PathBuf>,
+    #[serde(default)]
+    pub lure_expected_canary_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub enable_fabric_killswitch: bool,
+    #[serde(default = "default_killswitch_session_id")]
+    pub killswitch_target_session_id: String,
 }
 
 impl Default for OsDefenseSection {
@@ -180,8 +200,26 @@ impl Default for OsDefenseSection {
             require_signed_policy: true,
             preferred_linux_backend: default_preferred_linux_backend(),
             aegis_mode: default_aegis_mode(),
+            owner_public_key_path: None,
+            policy_pin_manifest_path: None,
+            agents_md_path: None,
+            presign_manifest_path: None,
+            presign_public_key_path: None,
+            presign_min_epoch: default_presign_min_epoch(),
+            lure_evidence_jsonl_path: None,
+            lure_expected_canary_path: None,
+            enable_fabric_killswitch: true,
+            killswitch_target_session_id: default_killswitch_session_id(),
         }
     }
+}
+
+fn default_presign_min_epoch() -> u64 {
+    1
+}
+
+fn default_killswitch_session_id() -> String {
+    "default-session".to_string()
 }
 
 fn default_preferred_linux_backend() -> String {
@@ -381,24 +419,13 @@ pub fn validate_upstream_url(url: &str, allow_insecure_http_loopback: bool) -> R
     let authority = uri
         .authority()
         .ok_or_else(|| anyhow!("upstream_base_url missing authority"))?;
-    if authority.as_str().contains('@') {
-        return Err(anyhow!("upstream_base_url must not contain userinfo"));
-    }
-    let host = authority.host();
-    match scheme {
-        "https" => Ok(()),
-        "http" => {
-            let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]";
-            if allow_insecure_http_loopback && is_loopback {
-                Ok(())
-            } else {
-                Err(anyhow!(
-                    "plaintext http upstream rejected (set allow_insecure_http_loopback = true for loopback only)"
-                ))
-            }
-        }
-        other => Err(anyhow!("unsupported upstream scheme `{other}`")),
-    }
+    veil_formal_model::validate_upstream_url_parts(
+        scheme,
+        authority.as_str(),
+        authority.host(),
+        allow_insecure_http_loopback,
+    )
+    .map_err(|reason| anyhow!("{reason}"))
 }
 
 #[cfg(test)]

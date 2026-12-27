@@ -23,6 +23,7 @@ pub mod onboarding;
 pub mod os_policy;
 pub mod persistence;
 pub mod scanner;
+pub mod serve_runtime;
 pub mod stealth;
 pub mod strict_json;
 pub mod telemetry;
