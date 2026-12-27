@@ -69,10 +69,11 @@ impl DeclassificationPolicy {
     }
 
     /// Validate a JSON payload fail-closed against the finite-domain declassification schema.
-    /// Rejects any unknown field, free-text string, nested object/array, or out-of-range integer.
+    /// Rejects duplicate keys, deep nesting, unknown fields, free-text strings, nested
+    /// objects/arrays, or out-of-range integers.
     pub fn validate_json(&self, raw_body: &[u8]) -> Result<(), String> {
-        let val: serde_json::Value =
-            serde_json::from_slice(raw_body).map_err(|e| format!("declass_invalid_json:{e}"))?;
+        let val = crate::strict_json::parse_strict_json(raw_body, 8)
+            .map_err(|e| format!("declass_strict_json_rejected:{e}"))?;
         let Some(obj) = val.as_object() else {
             return Err("declass_root_must_be_object".to_string());
         };

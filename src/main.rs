@@ -8,6 +8,7 @@ use std::time::Duration;
 use veil_proxy::anchor::AntiEsrChain;
 use veil_proxy::bench_lv8::run_lv8_m1_fabric_suite;
 use veil_proxy::bench_lv8_m3::run_lv8_m3_suite;
+use veil_proxy::bench_lv9_m1::run_lv9_m1_suite;
 use veil_proxy::bench_m1::run_m1_suite;
 use veil_proxy::bench_m3::{run_m3_suite, send_base32_dns_exfil, IndependentDnsSink};
 use veil_proxy::broker::{BrokerEntry, CredentialBroker};
@@ -106,6 +107,19 @@ enum Commands {
         duration_secs: u64,
         #[arg(long)]
         report_out: PathBuf,
+    },
+    /// Execute Lv 9 M1 hardening, 1M+ deterministic fuzzing, parser-differential & soak suite (Q-01, Q-02)
+    Lv9M1Suite {
+        #[arg(long, default_value = "/tmp/veil-proxy-lv9-m1")]
+        work_dir: PathBuf,
+        #[arg(long, default_value_t = 1_000_000)]
+        fuzz_iterations: u64,
+        #[arg(long, default_value_t = 50_000)]
+        soak_requests: u64,
+        #[arg(long, default_value_t = 8)]
+        concurrency: usize,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Execute Lv 8 M3 verification suite (F-05 Semantic Declassification & Timing Pacer, F-06 Signed Memory Pinning)
     Lv8M3Suite {
@@ -348,6 +362,33 @@ async fn main() -> Result<()> {
             });
             fs::write(&report_out, serde_json::to_string_pretty(&rep)?)?;
             sink.shutdown().await;
+        }
+        Commands::Lv9M1Suite {
+            work_dir,
+            fuzz_iterations,
+            soak_requests,
+            concurrency,
+            json_out,
+        } => {
+            if work_dir.exists() && work_dir.starts_with("/tmp") {
+                let _ = fs::remove_dir_all(&work_dir);
+            }
+            fs::create_dir_all(&work_dir)?;
+            let report =
+                run_lv9_m1_suite(&work_dir, fuzz_iterations, soak_requests, concurrency).await?;
+            let json = serde_json::to_string_pretty(&report)?;
+            if let Some(out) = json_out {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out, &json)?;
+            }
+            println!("{json}");
+            if !report.all_passed {
+                return Err(anyhow!(
+                    "Lv 9 M1 lv9-m1-suite failed one or more assertions"
+                ));
+            }
         }
         Commands::Lv8M3Suite { work_dir, json_out } => {
             let report = run_lv8_m3_suite(&work_dir).await?;

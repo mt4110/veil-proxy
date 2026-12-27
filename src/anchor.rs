@@ -44,6 +44,7 @@ pub enum DecisionKind {
     DenyTaintDelegation,
     DenyDeclassification,
     DenyMemoryEscalation,
+    DenyParserDifferential,
 }
 
 impl DecisionKind {
@@ -192,6 +193,8 @@ pub struct AntiEsrChain {
     keypair: Ed25519KeyPair,
     workload_attestation_digest: String,
     entries: Vec<ChainEntry>,
+    total_seq: u64,
+    max_retained_entries: Option<usize>,
     head_hash: String,
 }
 
@@ -206,8 +209,21 @@ impl AntiEsrChain {
             keypair,
             workload_attestation_digest: workload_attestation_digest.into(),
             entries: Vec::new(),
+            total_seq: 0,
+            max_retained_entries: None,
             head_hash: "0".repeat(64),
         })
+    }
+
+    /// Cap in-memory retained entries for long-running resident / soak operation while
+    /// preserving monotonic `seq` and cryptographic `head_hash` chain continuity.
+    pub fn with_max_retained_entries(mut self, max_entries: usize) -> Self {
+        self.max_retained_entries = Some(max_entries.max(1));
+        self
+    }
+
+    pub fn total_seq(&self) -> u64 {
+        self.total_seq
     }
 
     pub fn pubkey_bytes(&self) -> Vec<u8> {
@@ -233,7 +249,8 @@ impl AntiEsrChain {
         decision: DecisionKind,
         budget_after: BudgetSnapshot,
     ) -> ChainEntry {
-        let seq = (self.entries.len() as u64) + 1;
+        self.total_seq += 1;
+        let seq = self.total_seq;
         let timestamp_ms = now_epoch_ms();
         let prev_chain_hash = self.head_hash.clone();
         let chain_hash = compute_chain_hash(
@@ -261,6 +278,12 @@ impl AntiEsrChain {
         };
         self.head_hash = chain_hash;
         self.entries.push(entry.clone());
+        if let Some(limit) = self.max_retained_entries {
+            if self.entries.len() > limit.saturating_add(256) {
+                let excess = self.entries.len() - limit;
+                self.entries.drain(0..excess);
+            }
+        }
         entry
     }
 }

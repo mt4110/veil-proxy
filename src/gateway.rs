@@ -23,6 +23,10 @@ use crate::mcp::McpGate;
 use crate::persistence::{now_epoch_ms, sha256_hex, BudgetSnapshot, PersistentStateStore};
 use crate::scanner::{ScanOutcome, ScannerEngine};
 use crate::stealth::analyze_stealth;
+use crate::strict_json::{
+    looks_like_json_container, parse_strict_json, validate_http_request_headers, StrictJsonError,
+    MAX_STRICT_JSON_DEPTH,
+};
 use anyhow::{anyhow, Result};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
@@ -31,6 +35,7 @@ use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use ring::digest::{Context as Sha256Context, SHA256};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
@@ -368,6 +373,18 @@ async fn handle_request(
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
+
+    // 1a. Strict HTTP framing & singleton security-header differential guard (INV-9.1)
+    if let Err(hdr_reason) = validate_http_request_headers(req.headers(), &path_and_query) {
+        return Ok(record_and_deny(
+            &state,
+            sha256_hex(path_and_query.as_bytes()),
+            DecisionKind::DenyParserDifferential,
+            StatusCode::BAD_REQUEST,
+            hdr_reason,
+            now_epoch_ms(),
+        ));
+    }
     let requested_handle = req
         .headers()
         .get("x-veil-cred-handle")
@@ -522,6 +539,32 @@ async fn handle_request(
             ),
             now_ms,
         ));
+    }
+
+    // 2b. Strict JSON parser-differential guard (duplicate keys, depth > 32, BiDi/NUL keys, trailing bytes)
+    if looks_like_json_container(&raw_body) {
+        match parse_strict_json(&raw_body, MAX_STRICT_JSON_DEPTH) {
+            Ok(_) => {}
+            Err(
+                e @ (StrictJsonError::DuplicateKey(_)
+                | StrictJsonError::DepthExceeded(_)
+                | StrictJsonError::SuspiciousKeyChars(_)
+                | StrictJsonError::TrailingBytes),
+            ) => {
+                return Ok(record_and_deny(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyParserDifferential,
+                    StatusCode::FORBIDDEN,
+                    format!("json_parser_differential:{e}"),
+                    now_ms,
+                ));
+            }
+            Err(StrictJsonError::Syntax(_)) => {
+                // Defer plain syntax handling to `scanner.scan_request_payload` so existing
+                // `require_json` 400 / raw-mode behavior stays unchanged.
+            }
+        }
     }
 
     // 3. In-process `veil-core` fail-closed DLP scan
@@ -1001,8 +1044,10 @@ async fn open_fresh_upstream_sender(
     }
 }
 
-/// Stream `text/event-stream` incrementally while scanning every chunk + 512 B sliding overlap
-/// window for secrets, canary tokens, and SSE-wrapped MCP JSON-RPC payloads.
+/// Stream `text/event-stream` incrementally while line-buffering each SSE frame (`\n`) and
+/// scanning every line + 512 B cross-line sliding overlap window for secrets, canary tokens,
+/// and SSE-wrapped MCP JSON-RPC payloads BEFORE emitting any byte of that line downstream.
+/// Uses O(1) streaming SHA-256 hashing so long-lived SSE streams never accumulate unbounded RAM.
 fn stream_sse_response(
     state: Arc<GatewayState>,
     status: StatusCode,
@@ -1015,11 +1060,65 @@ fn stream_sse_response(
 
     tokio::spawn(async move {
         let mut overlap = String::new();
+        let mut line_buf: Vec<u8> = Vec::new();
         let mut total_bytes: usize = 0;
-        let max_stream_bytes = state.scanner.max_body_bytes().saturating_mul(8);
-        let mut stream_hash_buf = Vec::new();
+        let max_line_bytes = state.scanner.max_body_bytes();
+        let max_stream_bytes = max_line_bytes.saturating_mul(8);
+        let mut stream_hasher = Sha256Context::new(&SHA256);
         let mut final_decision = DecisionKind::Allow;
 
+        let inspect_and_emit_line = |state: &GatewayState,
+                                     overlap: &mut String,
+                                     line_bytes: &[u8]|
+         -> Result<(), (DecisionKind, &'static str)> {
+            let line_text = String::from_utf8_lossy(line_bytes);
+            let combined = format!("{overlap}{line_text}");
+
+            // 1. Canary / broker breach check across chunk & line boundaries
+            if state.broker.detect_breach(&combined).is_some() {
+                return Err((DecisionKind::DenyDecoy, "sse_canary_breach_aborted"));
+            }
+
+            // 2. Fail-closed `veil-core` DLP check across chunk & line boundaries
+            if !state
+                .scanner
+                .scan_raw_bytes(combined.as_bytes(), "sse_chunk")
+                .is_clean()
+            {
+                return Err((DecisionKind::DenyResponseDlp, "sse_dlp_violation_aborted"));
+            }
+
+            // 3. Complete-line MCP JSON-RPC check on `data: {...}` SSE lines (immune to 1-byte splits)
+            if let Some(mcp) = &state.mcp_gate {
+                if let Some(json_part) = line_text.strip_prefix("data:") {
+                    let trimmed = json_part.trim();
+                    if trimmed.starts_with('{') {
+                        if let Err(v) = mcp.inspect_response(
+                            &state.config.upstream_id,
+                            trimmed.as_bytes(),
+                            &state.scanner,
+                            &state.broker,
+                        ) {
+                            return Err((v.decision_kind(), "sse_mcp_violation_aborted"));
+                        }
+                    }
+                }
+            }
+
+            // Update 512-byte sliding overlap tail (UTF-8 char boundary safe)
+            if combined.len() > 512 {
+                let mut start = combined.len() - 512;
+                while !combined.is_char_boundary(start) {
+                    start += 1;
+                }
+                *overlap = combined[start..].to_string();
+            } else {
+                *overlap = combined;
+            }
+            Ok(())
+        };
+
+        let mut aborted = false;
         while let Some(frame_res) = upstream_body.frame().await {
             let Ok(frame) = frame_res else {
                 final_decision = DecisionKind::DenyFailClosed;
@@ -1029,6 +1128,7 @@ fn stream_sse_response(
                         "upstream_sse_read_error",
                     )))
                     .await;
+                aborted = true;
                 break;
             };
             let Some(chunk) = frame.data_ref() else {
@@ -1043,89 +1143,73 @@ fn stream_sse_response(
                         "sse_stream_size_exceeded",
                     )))
                     .await;
+                aborted = true;
                 break;
             }
 
-            let chunk_text = String::from_utf8_lossy(chunk);
-            let combined = format!("{overlap}{chunk_text}");
-
-            // 1. Canary / broker breach check across chunk boundary
-            if state.broker.detect_breach(&combined).is_some() {
-                final_decision = DecisionKind::DenyDecoy;
+            line_buf.extend_from_slice(chunk);
+            if line_buf.len() > max_line_bytes {
+                final_decision = DecisionKind::DenyFailClosed;
                 let _ = tx
                     .send(Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "sse_canary_breach_aborted",
+                        std::io::ErrorKind::InvalidData,
+                        "sse_line_size_exceeded",
                     )))
                     .await;
+                aborted = true;
                 break;
             }
 
-            // 2. Fail-closed `veil-core` DLP check across chunk boundary
-            if !state
-                .scanner
-                .scan_raw_bytes(combined.as_bytes(), "sse_chunk")
-                .is_clean()
-            {
-                final_decision = DecisionKind::DenyResponseDlp;
-                let _ = tx
-                    .send(Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "sse_dlp_violation_aborted",
-                    )))
-                    .await;
-                break;
-            }
-
-            // 3. Optional MCP JSON-RPC check on `data: {...}` SSE lines
-            if let Some(mcp) = &state.mcp_gate {
-                let mut mcp_violated = None;
-                for line in chunk_text.lines() {
-                    if let Some(json_part) = line.strip_prefix("data:") {
-                        let trimmed = json_part.trim();
-                        if trimmed.starts_with('{') {
-                            if let Err(v) = mcp.inspect_response(
-                                &state.config.upstream_id,
-                                trimmed.as_bytes(),
-                                &state.scanner,
-                                &state.broker,
-                            ) {
-                                mcp_violated = Some(v.decision_kind());
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Some(kind) = mcp_violated {
+            while let Some(nl_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let complete_line: Vec<u8> = line_buf.drain(..=nl_pos).collect();
+                if let Err((kind, msg)) =
+                    inspect_and_emit_line(&state, &mut overlap, &complete_line)
+                {
                     final_decision = kind;
                     let _ = tx
                         .send(Err(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
-                            "sse_mcp_violation_aborted",
+                            msg,
                         )))
                         .await;
+                    aborted = true;
+                    break;
+                }
+                stream_hasher.update(&complete_line);
+                if tx
+                    .send(Ok(Frame::data(Bytes::from(complete_line))))
+                    .await
+                    .is_err()
+                {
+                    aborted = true;
                     break;
                 }
             }
-
-            // Update 512-byte sliding overlap tail (UTF-8 char boundary safe)
-            if combined.len() > 512 {
-                let mut start = combined.len() - 512;
-                while !combined.is_char_boundary(start) {
-                    start += 1;
-                }
-                overlap = combined[start..].to_string();
-            } else {
-                overlap = combined;
-            }
-
-            stream_hash_buf.extend_from_slice(chunk);
-            if tx.send(Ok(Frame::data(chunk.clone()))).await.is_err() {
+            if aborted {
                 break;
             }
         }
 
-        let resp_hash = sha256_hex(&stream_hash_buf);
+        // Flush any trailing partial SSE line on clean EOF after strict inspection
+        if !aborted && !line_buf.is_empty() {
+            match inspect_and_emit_line(&state, &mut overlap, &line_buf) {
+                Ok(()) => {
+                    stream_hasher.update(&line_buf);
+                    let _ = tx.send(Ok(Frame::data(Bytes::from(line_buf)))).await;
+                }
+                Err((kind, msg)) => {
+                    final_decision = kind;
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            msg,
+                        )))
+                        .await;
+                }
+            }
+        }
+
+        let resp_hash = hex::encode(stream_hasher.finish().as_ref());
         if let Ok(mut chain) = state.chain.lock() {
             chain.append(req_hash, resp_hash, final_decision, budget_snapshot);
         }
