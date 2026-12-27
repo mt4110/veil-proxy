@@ -46,40 +46,55 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// Optional external TOML configuration file (overrides CLI flags)
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long, default_value = "127.0.0.1:18080")]
+    listen: SocketAddr,
+    #[arg(long)]
+    upstream: Option<String>,
+    #[arg(long, default_value = "./veil-proxy-state")]
+    state_dir: PathBuf,
+    #[arg(long, default_value = "gateway_strict")]
+    profile: String,
+    #[arg(long)]
+    local_auth_token: Option<String>,
+    #[arg(long, default_value = "default-workload")]
+    workload_id: String,
+    #[arg(long)]
+    broker_handle: Option<String>,
+    #[arg(long)]
+    broker_secret_env: Option<String>,
+    /// Optional custom CA PEM file for verifying private HTTPS upstreams
+    #[arg(long)]
+    upstream_ca_pem: Option<PathBuf>,
+    /// Enable MCP JSON-RPC security gate (tools/list SHA-256 pinning, Tool Poisoning, ContextLeak, Destructive SQL)
+    #[arg(long, default_value_t = false)]
+    enable_mcp_gate: bool,
+    #[arg(long)]
+    mcp_pin_store: Option<PathBuf>,
+    /// Allow plaintext http:// upstream ONLY on loopback (127.0.0.1 / ::1 / localhost)
+    #[arg(long, default_value_t = false)]
+    allow_insecure_http_loopback: bool,
+    /// Optional veil-presign TreeManifest JSON to verify fail-closed before binding
+    #[arg(long)]
+    presign_manifest: Option<PathBuf>,
+    /// Public key hex file required when --presign-manifest is provided
+    #[arg(long)]
+    presign_public_key: Option<PathBuf>,
+    /// Minimum acceptable veil-presign epoch when --presign-manifest is provided
+    #[arg(long, default_value_t = 0)]
+    presign_min_epoch: u64,
+    #[arg(long, default_value_t = true)]
+    inspect_responses: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Run resident loopback-only HTTPS/SSE/MCP DLP gateway
-    Serve {
-        /// Optional external TOML configuration file (overrides CLI flags)
-        #[arg(long)]
-        config: Option<PathBuf>,
-        #[arg(long, default_value = "127.0.0.1:18080")]
-        listen: SocketAddr,
-        #[arg(long)]
-        upstream: Option<String>,
-        #[arg(long, default_value = "./veil-proxy-state")]
-        state_dir: PathBuf,
-        #[arg(long, default_value = "gateway_strict")]
-        profile: String,
-        #[arg(long)]
-        local_auth_token: Option<String>,
-        #[arg(long, default_value = "default-workload")]
-        workload_id: String,
-        #[arg(long)]
-        broker_handle: Option<String>,
-        #[arg(long)]
-        broker_secret_env: Option<String>,
-        /// Optional custom CA PEM file for verifying private HTTPS upstreams
-        #[arg(long)]
-        upstream_ca_pem: Option<PathBuf>,
-        /// Enable MCP JSON-RPC security gate (tools/list SHA-256 pinning, Tool Poisoning, ContextLeak, Destructive SQL)
-        #[arg(long, default_value_t = false)]
-        enable_mcp_gate: bool,
-        #[arg(long)]
-        mcp_pin_store: Option<PathBuf>,
-        #[arg(long, default_value_t = true)]
-        inspect_responses: bool,
-    },
+    Serve(Box<ServeArgs>),
     /// Execute Lv 9 M3 Q-06b signed fanotify execution manifest suite (+ optional live Linux fanotify)
     ExecManifestSuite {
         #[arg(long)]
@@ -300,21 +315,26 @@ enum Commands {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Serve {
-            config,
-            listen,
-            upstream,
-            state_dir,
-            profile,
-            local_auth_token,
-            workload_id,
-            broker_handle,
-            broker_secret_env,
-            upstream_ca_pem,
-            enable_mcp_gate,
-            mcp_pin_store,
-            inspect_responses,
-        } => {
+        Commands::Serve(serve_args) => {
+            let ServeArgs {
+                config,
+                listen,
+                upstream,
+                state_dir,
+                profile,
+                local_auth_token,
+                workload_id,
+                broker_handle,
+                broker_secret_env,
+                upstream_ca_pem,
+                enable_mcp_gate,
+                mcp_pin_store,
+                allow_insecure_http_loopback,
+                presign_manifest,
+                presign_public_key,
+                presign_min_epoch,
+                inspect_responses,
+            } = *serve_args;
             let (state, live_runtime) = if let Some(cfg_path) = config {
                 let file_cfg = ProxyConfigFile::load_from_path(&cfg_path)?;
                 let base_dir = cfg_path
@@ -324,9 +344,26 @@ async fn main() -> Result<()> {
                     veil_proxy::serve_runtime::build_live_serve_gateway(&file_cfg, base_dir)?;
                 (gw_state, Some(rt))
             } else {
+                if !listen.ip().is_loopback() {
+                    return Err(anyhow!(
+                        "veil-proxy serve --listen must bind to a loopback address (got {})",
+                        listen
+                    ));
+                }
                 let upstream = upstream.ok_or_else(|| {
                     anyhow!("--upstream is required when --config is not provided")
                 })?;
+                veil_proxy::config::validate_upstream_url(&upstream, allow_insecure_http_loopback)?;
+                if let Some(manifest_path) = presign_manifest.as_deref() {
+                    let pub_path = presign_public_key.as_deref().ok_or_else(|| {
+                        anyhow!("--presign-manifest requires --presign-public-key")
+                    })?;
+                    veil_proxy::serve_runtime::verify_presign_manifest_paths(
+                        manifest_path,
+                        pub_path,
+                        presign_min_epoch,
+                    )?;
+                }
                 let rule_profile = match profile.as_str() {
                     "full_default" => RuleProfile::FullDefault,
                     "no_unlabeled_pii" => RuleProfile::NoUnlabeledPii,
