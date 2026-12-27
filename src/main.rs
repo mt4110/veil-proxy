@@ -22,6 +22,7 @@ use veil_proxy::gateway::{
 use veil_proxy::keeper::render_whitelist_profile;
 use veil_proxy::mcp::{McpGate, McpGateConfig};
 use veil_proxy::onboarding::{run_doctor, run_init, run_lv9_m2_suite, InitOptions};
+use veil_proxy::os_policy::run_lv10_m3_l05_suite;
 use veil_proxy::persistence::{BudgetPolicy, PersistentStateStore};
 use veil_proxy::scanner::{
     RuleProfile, ScannerEngine, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH,
@@ -143,6 +144,13 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Execute Lv 10 M3 L-05 unified signed OS policy & 4-layer closed-loop Kill-Switch suite
+    Lv10M3Suite {
+        #[arg(long, default_value = "/tmp/veil-proxy-lv10-m3")]
+        work_dir: PathBuf,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Execute Lv 9 M2 onboarding, doctor negative controls, SIEM (OTel/CEF) & /metrics suite (Q-03, Q-04)
     Lv9M2Suite {
@@ -682,6 +690,22 @@ async fn main() -> Result<()> {
                 results.insert(label.to_string(), serde_json::Value::String(res));
             }
             println!("{}", serde_json::to_string_pretty(&results)?);
+        }
+        Commands::Lv10M3Suite { work_dir, json_out } => {
+            let report = run_lv10_m3_l05_suite(&work_dir)?;
+            let text = serde_json::to_string_pretty(&report)?;
+            if let Some(path) = json_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(&path, format!("{text}\n"))?;
+            }
+            println!("{text}");
+            if !report.all_passed {
+                return Err(anyhow!("Lv10M3Suite failed"));
+            }
         }
         Commands::RenderKeeperProfile {
             profile_name,

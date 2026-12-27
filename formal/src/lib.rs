@@ -189,6 +189,128 @@ pub fn bft_4node_quorums_have_honest_overlap(q1_mask: u8, q2_mask: u8, byzantine
     honest_intersection.count_ones() >= 1
 }
 
+// === Lv 10 Formal Security Models (Harnesses 6..8) ===
+
+pub const FORMAL_LSM_ALLOW: i32 = 0;
+pub const FORMAL_LSM_DENY_EPERM: i32 = -1;
+pub const FORMAL_HOOK_BPRM: u8 = 21;
+pub const FORMAL_HOOK_FILE_OPEN: u8 = 22;
+pub const FORMAL_HOOK_SOCKET_CONNECT: u8 = 23;
+
+/// Pure decision model mirroring `veil-warden-ebpf` double-buffered LSM hooks (`INV-10.3`).
+pub fn formal_lsm_double_buffer_verdict(
+    prior_retval: i32,
+    in_scope: bool,
+    cgroup_revoked: bool,
+    enforce: bool,
+    hook: u8,
+    active_bank: u8,
+    bank0_matched: bool,
+    bank1_matched: bool,
+) -> i32 {
+    if prior_retval != 0 {
+        return prior_retval;
+    }
+    if !in_scope {
+        return FORMAL_LSM_ALLOW;
+    }
+    if cgroup_revoked {
+        return FORMAL_LSM_DENY_EPERM;
+    }
+    if !enforce {
+        return FORMAL_LSM_ALLOW;
+    }
+    let matched = if (active_bank & 1) == 0 {
+        bank0_matched
+    } else {
+        bank1_matched
+    };
+    match hook {
+        FORMAL_HOOK_BPRM => {
+            if matched {
+                FORMAL_LSM_ALLOW
+            } else {
+                FORMAL_LSM_DENY_EPERM
+            }
+        }
+        FORMAL_HOOK_FILE_OPEN | FORMAL_HOOK_SOCKET_CONNECT => {
+            if matched {
+                FORMAL_LSM_DENY_EPERM
+            } else {
+                FORMAL_LSM_ALLOW
+            }
+        }
+        _ => FORMAL_LSM_ALLOW,
+    }
+}
+
+pub const LL_BIT_WRITE: u16 = 1 << 1;
+pub const LL_BIT_REMOVE_FILE: u16 = 1 << 5;
+pub const LL_BIT_TRUNCATE: u16 = 1 << 14;
+pub const LL_WRITE_FAMILY: u16 = LL_BIT_WRITE | LL_BIT_REMOVE_FILE | LL_BIT_TRUNCATE;
+
+/// Pure model of Sandlock Landlock + COW disposition (`INV-10.1`, `INV-10.2`).
+pub fn formal_sandlock_effective_rights(
+    parent_rights: u16,
+    requested_child_rights: u16,
+    cow_active: bool,
+) -> u16 {
+    let attenuated = parent_rights & requested_child_rights;
+    if cow_active {
+        attenuated & !LL_WRITE_FAMILY
+    } else {
+        attenuated
+    }
+}
+
+/// Pure COW commit decision: commit is reachable ONLY when `mode_is_commit && clean_exit && !killed`.
+pub fn formal_cow_should_commit(
+    mode_is_commit: bool,
+    clean_exit: bool,
+    killed_by_policy: bool,
+) -> bool {
+    mode_is_commit && clean_exit && !killed_by_policy
+}
+
+/// Pure 4-layer closed-loop Kill-Switch convergence gate (`INV-10.5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormalKillSwitchOutcome {
+    pub accepted: bool,
+    pub proxy_revoked: bool,
+    pub tell_aborted: bool,
+    pub warden_revoked: bool,
+    pub amnesia_zeroized: bool,
+    pub all_layers_converged: bool,
+}
+
+pub fn formal_four_layer_killswitch(
+    sig_valid: bool,
+    signer_trusted: bool,
+    tell_hook_ok: bool,
+    warden_hook_ok: bool,
+    amnesia_hook_ok: bool,
+) -> FormalKillSwitchOutcome {
+    if !sig_valid || !signer_trusted {
+        return FormalKillSwitchOutcome {
+            accepted: false,
+            proxy_revoked: false,
+            tell_aborted: false,
+            warden_revoked: false,
+            amnesia_zeroized: false,
+            all_layers_converged: false,
+        };
+    }
+    let all_layers_converged = tell_hook_ok && warden_hook_ok && amnesia_hook_ok;
+    FormalKillSwitchOutcome {
+        accepted: true,
+        proxy_revoked: true,
+        tell_aborted: tell_hook_ok,
+        warden_revoked: warden_hook_ok,
+        amnesia_zeroized: amnesia_hook_ok,
+        all_layers_converged,
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -334,6 +456,108 @@ mod kani_proofs {
         kani::assume((q2 & 0b1111).count_ones() >= 3);
         kani::assume((byz & 0b1111).count_ones() <= 1);
         assert!(bft_4node_quorums_have_honest_overlap(q1, q2, byz));
+    }
+
+    #[kani::proof]
+    fn proof_lsm_double_buffer_no_unprotected_window() {
+        let in_scope: bool = kani::any();
+        let cgroup_revoked: bool = kani::any();
+        let enforce: bool = kani::any();
+        let active_bank: u8 = kani::any();
+        let bank0_matched: bool = kani::any();
+        let bank1_matched: bool = kani::any();
+        let hook_idx: u8 = kani::any();
+        kani::assume(hook_idx < 3);
+        let hook = match hook_idx {
+            0 => FORMAL_HOOK_BPRM,
+            1 => FORMAL_HOOK_FILE_OPEN,
+            _ => FORMAL_HOOK_SOCKET_CONNECT,
+        };
+
+        let verdict = formal_lsm_double_buffer_verdict(
+            0,
+            in_scope,
+            cgroup_revoked,
+            enforce,
+            hook,
+            active_bank,
+            bank0_matched,
+            bank1_matched,
+        );
+
+        // 1. Out-of-scope host processes are NEVER falsely denied.
+        if !in_scope {
+            assert_eq!(verdict, FORMAL_LSM_ALLOW);
+        }
+        // 2. Revoked scoped cgroup is ALWAYS denied -EPERM regardless of bank or mode.
+        if in_scope && cgroup_revoked {
+            assert_eq!(verdict, FORMAL_LSM_DENY_EPERM);
+        }
+        // 3. Double-buffer swap invariant: when both banks protect a denied file/socket
+        //    (or neither bank allows a rogue ELF), NO bank index can open an unprotected window.
+        if in_scope && enforce && !cgroup_revoked {
+            if hook == FORMAL_HOOK_BPRM && !bank0_matched && !bank1_matched {
+                assert_eq!(verdict, FORMAL_LSM_DENY_EPERM);
+            }
+            if (hook == FORMAL_HOOK_FILE_OPEN || hook == FORMAL_HOOK_SOCKET_CONNECT)
+                && bank0_matched
+                && bank1_matched
+            {
+                assert_eq!(verdict, FORMAL_LSM_DENY_EPERM);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_sandlock_monotonic_privilege_drop_and_cow_isolation() {
+        let parent_rights: u16 = kani::any();
+        let requested_rights: u16 = kani::any();
+        let cow_active: bool = kani::any();
+        let mode_is_commit: bool = kani::any();
+        let clean_exit: bool = kani::any();
+        let killed_by_policy: bool = kani::any();
+
+        let eff = formal_sandlock_effective_rights(parent_rights, requested_rights, cow_active);
+        // 1. Strict monotonic attenuation: child NEVER gains any right absent in parent.
+        assert_eq!(eff & !parent_rights, 0);
+        // 2. When COW is active, direct write/remove/truncate bits on host workspace are strictly 0.
+        if cow_active {
+            assert_eq!(eff & LL_WRITE_FAMILY, 0);
+        }
+        // 3. Killed or non-clean or non-commit COW runs NEVER commit to host workspace.
+        let committed = formal_cow_should_commit(mode_is_commit, clean_exit, killed_by_policy);
+        if killed_by_policy || !clean_exit || !mode_is_commit {
+            assert!(!committed);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_four_layer_killswitch_fail_closed_convergence() {
+        let sig_valid: bool = kani::any();
+        let signer_trusted: bool = kani::any();
+        let tell_ok: bool = kani::any();
+        let warden_ok: bool = kani::any();
+        let amnesia_ok: bool = kani::any();
+
+        let out =
+            formal_four_layer_killswitch(sig_valid, signer_trusted, tell_ok, warden_ok, amnesia_ok);
+
+        // 1. Forged or untrusted event triggers ZERO layers and is never accepted.
+        if !sig_valid || !signer_trusted {
+            assert!(!out.accepted);
+            assert!(!out.proxy_revoked);
+            assert!(!out.tell_aborted);
+            assert!(!out.warden_revoked);
+            assert!(!out.amnesia_zeroized);
+            assert!(!out.all_layers_converged);
+        }
+        // 2. `all_layers_converged` is true IFF signature+signer valid AND all 4 layers succeeded.
+        if out.all_layers_converged {
+            assert!(sig_valid && signer_trusted);
+            assert!(
+                out.proxy_revoked && out.tell_aborted && out.warden_revoked && out.amnesia_zeroized
+            );
+        }
     }
 }
 
