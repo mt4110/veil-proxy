@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use veil_proxy::aegis_bridge::run_lv11_aegis_bridge_suite;
 use veil_proxy::anchor::AntiEsrChain;
 use veil_proxy::bench_lv8::run_lv8_m1_fabric_suite;
 use veil_proxy::bench_lv8_m3::run_lv8_m3_suite;
@@ -144,6 +145,11 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Execute Lv 11 Aegis loose-coupled NOTIFY observation, SE & PF Kill-Switch bridge suite
+    Lv11AegisBridgeSuite {
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Execute Lv 10 M3 L-05 unified signed OS policy & 4-layer closed-loop Kill-Switch suite
     Lv10M3Suite {
@@ -690,6 +696,22 @@ async fn main() -> Result<()> {
                 results.insert(label.to_string(), serde_json::Value::String(res));
             }
             println!("{}", serde_json::to_string_pretty(&results)?);
+        }
+        Commands::Lv11AegisBridgeSuite { json_out } => {
+            let report = run_lv11_aegis_bridge_suite()?;
+            let text = serde_json::to_string_pretty(&report)?;
+            if let Some(path) = json_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(&path, format!("{text}\n"))?;
+            }
+            println!("{text}");
+            if !report.all_passed {
+                return Err(anyhow!("Lv11AegisBridgeSuite failed"));
+            }
         }
         Commands::Lv10M3Suite { work_dir, json_out } => {
             let report = run_lv10_m3_l05_suite(&work_dir)?;

@@ -1,3 +1,4 @@
+pub mod aegis_bridge;
 pub mod amnesia;
 pub mod anchor;
 pub mod bench_lv8;
