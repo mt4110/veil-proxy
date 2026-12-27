@@ -754,11 +754,12 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Lv12M1OpsSuite { work_dir, json_out } => {
-            if work_dir.exists() && work_dir.starts_with("/tmp") {
-                let _ = fs::remove_dir_all(&work_dir);
+            let run_dir = work_dir.join("veil-proxy-lv12-m1-run");
+            if run_dir.exists() {
+                let _ = fs::remove_dir_all(&run_dir);
             }
-            fs::create_dir_all(&work_dir)?;
-            let rep = run_lv12_m1_ops_suite(&work_dir)?;
+            fs::create_dir_all(&run_dir)?;
+            let rep = run_lv12_m1_ops_suite(&run_dir)?;
             let json = serde_json::to_string_pretty(&rep)?;
             if let Some(out) = json_out {
                 if let Some(parent) = out.parent() {

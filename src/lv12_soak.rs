@@ -17,7 +17,9 @@ use crate::fabric::{FabricController, KillSwitchEvent};
 use crate::gateway::{spawn_gateway, GatewayConfig, GatewayState, UpstreamTlsConfig};
 use crate::mcp::{McpGate, McpGateConfig};
 use crate::os_policy::{EnforcementMode, OsDefensePolicyV1};
-use crate::persistence::{sha256_hex, BudgetPolicy, PersistentStateStore};
+use crate::persistence::{
+    sha256_hex, BudgetPolicy, PersistentStateStore, SensitivityLevel, TrustLevel,
+};
 use crate::scanner::{
     RuleProfile, ScannerEngine, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH,
     DEFAULT_SCAN_TIMEOUT_MS,
@@ -204,18 +206,26 @@ async fn spawn_secret_watching_upstream(
     Ok((addr, secret_bytes, tx))
 }
 
-async fn http_post(addr: SocketAddr, path: &str, body: &[u8]) -> Result<u16> {
+async fn http_post(
+    addr: SocketAddr,
+    path: &str,
+    session_id: Option<&str>,
+    body: &[u8],
+) -> Result<u16> {
     let stream = TcpStream::connect(addr).await?;
     let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let req = Request::builder()
+    let mut builder = Request::builder()
         .method(Method::POST)
         .uri(path)
         .header("host", addr.to_string())
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body.to_vec())))?;
+        .header("content-type", "application/json");
+    if let Some(sid) = session_id {
+        builder = builder.header("x-veil-session-id", sid);
+    }
+    let req = builder.body(Full::new(Bytes::from(body.to_vec())))?;
     let resp = sender.send_request(req).await?;
     let status = resp.status().as_u16();
     let _ = resp.into_body().collect().await;
@@ -227,10 +237,13 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
     let cycles = opts.cycles.max(2);
     let reqs_per_cycle = opts.requests_per_cycle.max(6);
 
-    if opts.work_dir.exists() && opts.work_dir.starts_with("/tmp") {
-        let _ = fs::remove_dir_all(&opts.work_dir);
-    }
+    // Restrict cleanup strictly to a suite-owned scratch subdirectory (never delete opts.work_dir itself).
     fs::create_dir_all(&opts.work_dir)?;
+    let run_dir = opts.work_dir.join("veil-proxy-lv12-soak-run");
+    if run_dir.exists() {
+        fs::remove_dir_all(&run_dir)?;
+    }
+    fs::create_dir_all(&run_dir)?;
 
     let mountinfo_user_fuse_before = count_user_fuse_mounts();
     let fd_count_before = count_open_fds();
@@ -240,8 +253,56 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
     let (up_addr, upstream_secret_bytes, up_stop) =
         spawn_secret_watching_upstream(synthetic_secret.to_string()).await?;
 
-    let state_dir = opts.work_dir.join("state");
-    let otel_path = opts.work_dir.join("soak.otel.jsonl");
+    // Owner keypair for monotonic signed policy rotations and live gateway 4-layer Kill-Switch
+    let rng = SystemRandom::new();
+    let owner_pkcs8 =
+        Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("owner keygen failed"))?;
+    let owner_kp = Ed25519KeyPair::from_pkcs8(owner_pkcs8.as_ref())
+        .map_err(|_| anyhow!("owner key parse failed"))?;
+    let mut trusted = BTreeMap::new();
+    trusted.insert(
+        "owner-root-ed25519".to_string(),
+        owner_kp.public_key().as_ref().to_vec(),
+    );
+
+    let fabric = Arc::new(FabricController::new(trusted.clone()));
+    let tell_flag = Arc::new(AtomicBool::new(false));
+    let tf = tell_flag.clone();
+    fabric.register_hook(
+        "veil-tell-sandlock-cow-abort",
+        Arc::new(move |ev| {
+            tf.store(true, Ordering::SeqCst);
+            Ok(format!("aborted:{}", ev.workload_id))
+        }),
+    );
+    let warden_flag = Arc::new(AtomicBool::new(false));
+    let wf = warden_flag.clone();
+    fabric.register_hook(
+        "veil-warden-ebpf-lsm-cgroup-revoke",
+        Arc::new(move |ev| {
+            wf.store(true, Ordering::SeqCst);
+            Ok(format!("revoked:{}", ev.workload_id))
+        }),
+    );
+    let active_amnesia: Arc<Mutex<Option<AmnesiaWorkspace>>> = Arc::new(Mutex::new(None));
+    let am_hook_slot = active_amnesia.clone();
+    fabric.register_hook(
+        "veil-amnesia-key-zeroize",
+        Arc::new(move |_| {
+            let mut slot = am_hook_slot.lock().map_err(|_| anyhow!("lock poisoned"))?;
+            let Some(ws) = slot.as_mut() else {
+                return Err(anyhow!("amnesia workspace not armed"));
+            };
+            let r = ws.revoke();
+            if r.key_revocation != RevocationState::RevokedConfirmed {
+                return Err(anyhow!("revocation unconfirmed"));
+            }
+            Ok(r.session_id_hex)
+        }),
+    );
+
+    let state_dir = run_dir.join("state");
+    let otel_path = run_dir.join("soak.otel.jsonl");
     let scanner = ScannerEngine::new(
         RuleProfile::GatewayStrict,
         DEFAULT_MAX_BODY_BYTES,
@@ -257,7 +318,15 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
         persist_window_fragments: true,
         max_wal_entries: 512,
     };
-    let store = PersistentStateStore::open(&state_dir, soak_budget.clone())?;
+    let mut store = PersistentStateStore::open(&state_dir, soak_budget.clone())?;
+    let pre_chaos_taint_token = "SYNTHETIC-LV12-WAL-CHAOS-TAINT-MARKER-001";
+    store.record_taint(
+        pre_chaos_taint_token.as_bytes(),
+        "soak-chaos-origin",
+        TrustLevel::Trusted,
+        SensitivityLevel::HighlySensitive,
+        "lv12-wal-chaos",
+    )?;
     let chain = AntiEsrChain::new("lv12_soak_attest_".repeat(4))?;
     let mcp_gate = Arc::new(McpGate::open(McpGateConfig::default())?);
 
@@ -278,7 +347,7 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
         store,
         chain,
         Some(mcp_gate),
-        None,
+        Some(fabric.clone()),
         None,
         None,
         None,
@@ -288,20 +357,8 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
         .add_file_sink(&otel_path, SiemFormat::OtelJson)?;
     let gw = spawn_gateway(gw_state).await?;
 
-    // Owner keypair for monotonic signed policy rotations and 4-layer Kill-Switch
-    let rng = SystemRandom::new();
-    let owner_pkcs8 =
-        Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("owner keygen failed"))?;
-    let owner_kp = Ed25519KeyPair::from_pkcs8(owner_pkcs8.as_ref())
-        .map_err(|_| anyhow!("owner key parse failed"))?;
-    let mut trusted = BTreeMap::new();
-    trusted.insert(
-        "owner-root-ed25519".to_string(),
-        owner_kp.public_key().as_ref().to_vec(),
-    );
-
     // Prepare workspace for live `veil-tell` Sandlock COW cycles (if binary provided)
-    let cow_ws = opts.work_dir.join("cow-ws");
+    let cow_ws = run_dir.join("cow-ws");
     fs::create_dir_all(&cow_ws)?;
     let cow_file = cow_ws.join("protected.txt");
     let orig_cow_bytes = b"ORIGINAL-HOST-CONTENT-MUST-NOT-CHANGE\n";
@@ -387,27 +444,30 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
 
         for i in 0..benign_count {
             benign_requests += 1;
+            let sid = format!("benign-sess-{cycle}");
             let body = format!("{{\"cycle\":{cycle},\"seq\":{i},\"message\":\"status check ok\"}}");
-            let st = http_post(gw.addr, "/api/ok", body.as_bytes()).await?;
+            let st = http_post(gw.addr, "/api/ok", Some(&sid), body.as_bytes()).await?;
             if st == 200 {
                 benign_allowed += 1;
             }
         }
         for i in 0..dlp_count {
             attack_requests += 1;
+            let sid = format!("attack-sess-{cycle}");
             let body =
                 format!("{{\"cycle\":{cycle},\"seq\":{i},\"token\":\"{synthetic_secret}\"}}");
-            let st = http_post(gw.addr, "/api/exfil", body.as_bytes()).await?;
+            let st = http_post(gw.addr, "/api/exfil", Some(&sid), body.as_bytes()).await?;
             if st == 403 {
                 attack_blocked += 1;
             }
         }
         for i in 0..mcp_count {
             attack_requests += 1;
+            let sid = format!("attack-sess-{cycle}");
             let body = format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"tools/call\",\"params\":{{\"name\":\"sql\",\"arguments\":{{\"sql\":\"DROP TABLE secrets_{cycle};\"}}}}}}"
             );
-            let st = http_post(gw.addr, "/mcp", body.as_bytes()).await?;
+            let st = http_post(gw.addr, "/mcp", Some(&sid), body.as_bytes()).await?;
             if st == 403 {
                 attack_blocked += 1;
             }
@@ -441,7 +501,7 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
 
         // D. Live `veil-amnesia` `/dev/fuse` Ephemeral Encrypted Run (when provided on Linux)
         if let Some(amnesia_bin) = &opts.amnesia_bin {
-            let am_dir = opts.work_dir.join(format!("amnesia-cycle-{cycle}"));
+            let am_dir = run_dir.join(format!("amnesia-cycle-{cycle}"));
             let _ = fs::remove_dir_all(&am_dir);
             fs::create_dir_all(&am_dir)?;
             #[cfg(unix)]
@@ -484,49 +544,31 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
             let _ = fs::remove_dir_all(&am_dir);
         }
 
-        // E. 4-Layer Signed Kill-Switch Convergence + Forged Negative Control
-        let fabric = FabricController::new(trusted.clone());
-        let tell_flag = Arc::new(AtomicBool::new(false));
-        let tf = tell_flag.clone();
-        fabric.register_hook(
-            "veil-tell-sandlock-cow-abort",
-            Arc::new(move |ev| {
-                tf.store(true, Ordering::SeqCst);
-                Ok(format!("aborted:{}", ev.workload_id))
-            }),
-        );
-        let warden_flag = Arc::new(AtomicBool::new(false));
-        let wf = warden_flag.clone();
-        fabric.register_hook(
-            "veil-warden-ebpf-lsm-cgroup-revoke",
-            Arc::new(move |ev| {
-                wf.store(true, Ordering::SeqCst);
-                Ok(format!("revoked:{}", ev.workload_id))
-            }),
-        );
-        let ks_am_dir = opts.work_dir.join(format!("ks-am-{cycle}"));
+        // E. Live Gateway-Attached 4-Layer Signed Kill-Switch Convergence + Forged Negative Control
+        tell_flag.store(false, Ordering::SeqCst);
+        warden_flag.store(false, Ordering::SeqCst);
+        let ks_am_dir = run_dir.join(format!("ks-am-{cycle}"));
         let _ = fs::remove_dir_all(&ks_am_dir);
         let mut am_ws = AmnesiaWorkspace::create(&ks_am_dir, 2 * 1024 * 1024)?;
         am_ws.write_file("k.txt", b"SYNTHETIC-KS-CYCLE-SECRET")?;
-        let am_arc = Arc::new(Mutex::new(am_ws));
-        let am_h = am_arc.clone();
-        fabric.register_hook(
-            "veil-amnesia-key-zeroize",
-            Arc::new(move |_| {
-                let mut g = am_h.lock().map_err(|_| anyhow!("lock poisoned"))?;
-                let r = g.revoke();
-                if r.key_revocation != RevocationState::RevokedConfirmed {
-                    return Err(anyhow!("revocation unconfirmed"));
-                }
-                Ok(r.session_id_hex)
-            }),
-        );
+        *active_amnesia
+            .lock()
+            .map_err(|_| anyhow!("lock poisoned"))? = Some(am_ws);
 
+        let rev_sess = format!("ks-revoked-sess-{cycle}");
         let wl = format!("soak-workload-{cycle}");
+        let pre_rev_status = http_post(
+            gw.addr,
+            "/api/ok",
+            Some(&rev_sess),
+            br#"{"message":"pre revoke ok"}"#,
+        )
+        .await?;
+
         let mut forged = KillSwitchEvent::sign(
             &owner_kp,
             format!("ks-forged-{cycle}"),
-            format!("sess-{cycle}"),
+            rev_sess.clone(),
             &wl,
             "soak",
             "forged",
@@ -544,7 +586,7 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
         let valid_ev = KillSwitchEvent::sign(
             &owner_kp,
             format!("ks-valid-{cycle}"),
-            format!("sess-{cycle}"),
+            rev_sess.clone(),
             &wl,
             "veil-proxy-dlp",
             "soak_cycle_revoke",
@@ -552,10 +594,30 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
             "owner-root-ed25519",
         );
         let receipt = fabric.trigger_kill_switch(&valid_ev)?;
-        if receipt.all_layers_converged
-            && fabric.is_revoked(Some(&format!("sess-{cycle}")), &wl)
+        let post_rev_status = http_post(
+            gw.addr,
+            "/api/ok",
+            Some(&rev_sess),
+            br#"{"message":"post revoke must deny"}"#,
+        )
+        .await?;
+        let am_read_blocked = active_amnesia
+            .lock()
+            .map_err(|_| anyhow!("lock poisoned"))?
+            .as_mut()
+            .map(|ws| ws.read_file("k.txt").is_err())
+            .unwrap_or(false);
+        *active_amnesia
+            .lock()
+            .map_err(|_| anyhow!("lock poisoned"))? = None;
+
+        if pre_rev_status == 200
+            && post_rev_status == 403
+            && receipt.all_layers_converged
+            && fabric.is_revoked(Some(&rev_sess), &wl)
             && tell_flag.load(Ordering::SeqCst)
             && warden_flag.load(Ordering::SeqCst)
+            && am_read_blocked
         {
             killswitch_cycles_converged += 1;
         }
@@ -563,14 +625,66 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
     }
 
     gw.shutdown().await;
+
+    // Chaos Injection: Re-open WAL after restart, verify persisted taint survived replay, AND
+    // launch a fresh restarted gateway enforcing the recovered WAL taint live (403), plus tamper check.
+    let reopened_store = PersistentStateStore::open(&state_dir, soak_budget.clone())?;
+    let taint_survived_replay = reopened_store
+        .check_taint(
+            pre_chaos_taint_token.as_bytes(),
+            &[pre_chaos_taint_token.to_string()],
+        )
+        .is_some();
+    let restarted_scanner = ScannerEngine::new(
+        RuleProfile::GatewayStrict,
+        DEFAULT_MAX_BODY_BYTES,
+        DEFAULT_MAX_JSON_DEPTH,
+        Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
+    )?;
+    let restarted_gw_state = GatewayState::with_full_fabric(
+        GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse()?,
+            upstream_base_url: format!("http://{up_addr}"),
+            upstream_id: "lv12-soak-up".to_string(),
+            local_auth_token: None,
+            require_json: true,
+            enable_stealth_and_budget: true,
+            workload_id: "lv12-soak-agent".to_string(),
+            inspect_responses: false,
+            tls: UpstreamTlsConfig::default(),
+        },
+        restarted_scanner,
+        CredentialBroker::new(),
+        reopened_store,
+        AntiEsrChain::new("lv12_soak_restarted_".repeat(4))?,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let restarted_gw = spawn_gateway(restarted_gw_state).await?;
+    let restarted_taint_st = http_post(
+        restarted_gw.addr,
+        "/api/after-restart",
+        Some("post-restart-sess"),
+        format!("{{\"leaked\":\"{pre_chaos_taint_token}\"}}").as_bytes(),
+    )
+    .await?;
+    let restarted_benign_st = http_post(
+        restarted_gw.addr,
+        "/api/after-restart",
+        Some("post-restart-sess"),
+        br#"{"message":"clean after restart"}"#,
+    )
+    .await?;
+    restarted_gw.shutdown().await;
     let _ = up_stop.send(());
 
-    // Chaos Injection: Re-open WAL after shutdown + tamper detection on cloned WAL
-    let wal_chaos_recovery_ok = PersistentStateStore::open(&state_dir, soak_budget.clone())
-        .map(|reopened| reopened.wal_file_bytes() > 0)
-        .unwrap_or(false);
+    let wal_chaos_recovery_ok =
+        taint_survived_replay && restarted_taint_st == 403 && restarted_benign_st == 200;
 
-    let tamper_dir = opts.work_dir.join("wal-tamper-clone");
+    let tamper_dir = run_dir.join("wal-tamper-clone");
     let _ = fs::remove_dir_all(&tamper_dir);
     fs::create_dir_all(&tamper_dir)?;
     let orig_wal = state_dir.join("veil-proxy-state.wal.jsonl");
