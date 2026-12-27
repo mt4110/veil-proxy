@@ -72,9 +72,15 @@ fn current_unix_ms() -> u64 {
 
 fn resolve_rel(base_dir: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let joined = base_dir.join(path);
+    if joined.exists() {
+        joined
+    } else if path.exists() {
         path.to_path_buf()
     } else {
-        base_dir.join(path)
+        joined
     }
 }
 
@@ -339,10 +345,22 @@ async fn tail_lure_jsonl_loop(
     let mut bridge = LureCanaryBridge::new(expected_canary_path, signer_id);
     let mut offset: u64 = 0;
     let mut pending = String::new();
+    #[cfg(unix)]
+    let mut last_identity: Option<(u64, u64)> = None;
 
     while !stop.load(Ordering::Relaxed) {
         if let Ok(mut f) = fs::File::open(&lure_path) {
             if let Ok(meta) = f.metadata() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let cur_id = (meta.dev(), meta.ino());
+                    if last_identity.is_some_and(|prev| prev != cur_id) {
+                        offset = 0;
+                        pending.clear();
+                    }
+                    last_identity = Some(cur_id);
+                }
                 if meta.len() < offset {
                     offset = 0;
                     pending.clear();
