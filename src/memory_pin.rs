@@ -132,24 +132,36 @@ impl MemoryPolicyGuard {
         Self { owner_pubkey }
     }
 
-    /// Enforce `INV-8.5`: untrusted records may ONLY enter `DataOnlyQuote`, NEVER privileged
-    /// instruction layers, and any record claiming `TrustedOwnerSigned` must verify against the
-    /// pinned owner Ed25519 public key.
+    /// Enforce `INV-8.5` via the formally verified `veil_formal_model::authorize_memory_transition`:
+    /// untrusted records may ONLY enter `DataOnlyQuote`, NEVER privileged instruction layers, and
+    /// any record claiming `TrustedOwnerSigned` must verify against the pinned owner Ed25519 key.
     pub fn authorize_memory_load(
         &self,
         record: &SignedMemoryRecord,
         target: ContextTargetLayer,
     ) -> Result<(), String> {
-        match record.trust_tier {
-            MemoryTrustTier::UntrustedExternalData => match target {
-                ContextTargetLayer::DataOnlyQuote => Ok(()),
-                ContextTargetLayer::SystemPrompt
-                | ContextTargetLayer::PolicyInstructions
-                | ContextTargetLayer::ToolDefinitions => Err(format!(
-                    "memory_elevation_denied:untrusted_record_{}_cannot_enter_{target:?}",
-                    record.record_id
-                )),
-            },
+        let formal_tier = match record.trust_tier {
+            MemoryTrustTier::TrustedOwnerSigned => {
+                veil_formal_model::FormalMemoryTier::TrustedOwnerSigned
+            }
+            MemoryTrustTier::UntrustedExternalData => {
+                veil_formal_model::FormalMemoryTier::UntrustedExternalData
+            }
+        };
+        let formal_target = match target {
+            ContextTargetLayer::SystemPrompt => veil_formal_model::FormalContextLayer::SystemPrompt,
+            ContextTargetLayer::PolicyInstructions => {
+                veil_formal_model::FormalContextLayer::PolicyInstructions
+            }
+            ContextTargetLayer::ToolDefinitions => {
+                veil_formal_model::FormalContextLayer::ToolDefinitions
+            }
+            ContextTargetLayer::DataOnlyQuote => {
+                veil_formal_model::FormalContextLayer::DataOnlyQuote
+            }
+        };
+        let owner_sig_valid = match record.trust_tier {
+            MemoryTrustTier::UntrustedExternalData => false,
             MemoryTrustTier::TrustedOwnerSigned => {
                 let Some(sig_hex) = record.owner_signature_hex.as_deref() else {
                     return Err(format!("memory_signature_missing:{}", record.record_id));
@@ -163,10 +175,11 @@ impl MemoryPolicyGuard {
                 );
                 UnparsedPublicKey::new(&ED25519, &self.owner_pubkey)
                     .verify(&payload, &sig_bytes)
-                    .map_err(|_| format!("memory_owner_signature_invalid:{}", record.record_id))?;
-                Ok(())
+                    .is_ok()
             }
-        }
+        };
+        veil_formal_model::authorize_memory_transition(formal_tier, owner_sig_valid, formal_target)
+            .map_err(|reason| format!("{reason}:{}", record.record_id))
     }
 
     /// Verify a pinned policy manifest (`AGENTS.md`, `.cursorrules`, etc.) against disk contents.

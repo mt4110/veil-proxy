@@ -30,6 +30,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 toml = "0.8"
 veil-config = { git = "https://github.com/mt4110/veil-rs.git", rev = "b452e3b" }
 veil-core = { git = "https://github.com/mt4110/veil-rs.git", rev = "b452e3b" }
+veil-formal-model = { path = "formal" }
 webpki-roots = "1"
 zeroize = { version = "1.8", features = ["derive"] }
 

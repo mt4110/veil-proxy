@@ -1,0 +1,9 @@
+[package]
+name = "veil-formal-model"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Zero-dependency pure-Rust security decision model & Kani bounded model checking harnesses for veil-proxy"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
