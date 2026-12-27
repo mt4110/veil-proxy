@@ -17,6 +17,7 @@ pub mod keeper;
 pub mod mcp;
 pub mod memory_pin;
 pub mod onboarding;
+pub mod os_policy;
 pub mod persistence;
 pub mod scanner;
 pub mod stealth;
