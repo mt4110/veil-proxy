@@ -997,26 +997,40 @@ pub async fn run_lv13_deception_suite(opts: &Lv13DeceptionOptions) -> Result<Lv1
         && !warden_hook_fired.load(Ordering::SeqCst);
 
     // 3. ATTACKER FOLLOWS CANARY URL -> Bounded Stall + Zero-Value Decoy + Hook-Wired Containment
-    let t0 = Instant::now();
-    let (_lure_status, decoy_body) = http_call(
-        lure_addr,
-        Method::GET,
-        &format!("{canary_path}?token={canary_token}"),
-        None,
-        None,
-        b"",
-    )
-    .await?;
-    let attacker_stall_ms = t0.elapsed().as_millis() as u64;
-    let decoy_response_contains_real_secret = decoy_body.contains(real_secret);
-
     let (formal_clamped_stall, _) =
         formal_deception_bounded_response(configured_stall_ms, configured_max_stall_ms, 0x01);
     let effective_max_stall_ms = configured_max_stall_ms.min(FORMAL_DECEPTION_MAX_STALL_MS);
     let stall_upper_bound_ms = effective_max_stall_ms
         .saturating_add(stall_scheduling_tolerance_ms)
         .min(FORMAL_DECEPTION_MAX_STALL_MS);
-    let attacker_stall_bounded = attacker_stall_ms >= formal_clamped_stall.saturating_sub(40)
+    let canary_timeout = Duration::from_millis(
+        stall_upper_bound_ms
+            .saturating_add(1_000)
+            .min(FORMAL_DECEPTION_MAX_STALL_MS),
+    );
+    let t0 = Instant::now();
+    let canary_call = tokio::time::timeout(
+        canary_timeout,
+        http_call(
+            lure_addr,
+            Method::GET,
+            &format!("{canary_path}?token={canary_token}"),
+            None,
+            None,
+            b"",
+        ),
+    )
+    .await;
+    let attacker_stall_ms = t0.elapsed().as_millis() as u64;
+    let (canary_completed_in_time, decoy_body) = match canary_call {
+        Ok(Ok((_lure_status, body))) => (true, body),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => (false, String::new()),
+    };
+    let decoy_response_contains_real_secret = decoy_body.contains(real_secret);
+
+    let attacker_stall_bounded = canary_completed_in_time
+        && attacker_stall_ms >= formal_clamped_stall.saturating_sub(40)
         && attacker_stall_ms <= stall_upper_bound_ms;
 
     // Wait briefly for veil-lure JSONL flush, then feed to LureCanaryBridge -> fires live hooks!
