@@ -84,6 +84,38 @@ fn resolve_rel(base_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Fail-closed verification of a `veil-presign` `TreeManifest` given explicit manifest and
+/// public-key paths. Shared between `--config` and CLI flag `veil-proxy serve` entrypoints.
+pub fn verify_presign_manifest_paths(
+    manifest_path: &Path,
+    pub_path: &Path,
+    min_epoch: u64,
+) -> Result<usize> {
+    let trusted_key = veil_presign::load_public_key_file(pub_path)
+        .map_err(|e| anyhow!("veil-presign public key load failed: {e}"))?;
+    let report = veil_presign::verify_tree_manifest(
+        manifest_path,
+        &[trusted_key],
+        current_unix_secs(),
+        min_epoch,
+    )
+    .map_err(|e| anyhow!("veil-presign tree manifest verification failed: {e}"))?;
+    if !report.all_passed {
+        let failures: Vec<String> = report
+            .entries
+            .iter()
+            .filter(|e| !e.passed)
+            .map(|e| format!("{}: {}", e.name, e.error.as_deref().unwrap_or("failed")))
+            .collect();
+        return Err(anyhow!(
+            "veil-presign admission rejected {} artifact(s): {}",
+            report.failed_count,
+            failures.join("; ")
+        ));
+    }
+    Ok(report.verified_count)
+}
+
 /// Fail-closed pre-bind verification of signed OS defense policy, `AGENTS.md` pin manifest,
 /// and `veil-presign` artifact tree manifest.
 pub fn verify_startup_os_defense(
@@ -178,29 +210,11 @@ pub fn verify_startup_os_defense(
                     "os_defense.presign_manifest_path requires os_defense.presign_public_key_path"
                 )
             })?;
-        let trusted_key = veil_presign::load_public_key_file(&pub_path)
-            .map_err(|e| anyhow!("veil-presign public key load failed: {e}"))?;
-        let report = veil_presign::verify_tree_manifest(
+        presign_tree_verified_count = verify_presign_manifest_paths(
             &manifest_path,
-            &[trusted_key],
-            current_unix_secs(),
+            &pub_path,
             cfg.os_defense.presign_min_epoch,
-        )
-        .map_err(|e| anyhow!("veil-presign tree manifest verification failed: {e}"))?;
-        if !report.all_passed {
-            let failures: Vec<String> = report
-                .entries
-                .iter()
-                .filter(|e| !e.passed)
-                .map(|e| format!("{}: {}", e.name, e.error.as_deref().unwrap_or("failed")))
-                .collect();
-            return Err(anyhow!(
-                "veil-presign admission rejected {} artifact(s): {}",
-                report.failed_count,
-                failures.join("; ")
-            ));
-        }
-        presign_tree_verified_count = report.verified_count;
+        )?;
     }
 
     Ok(StartupDefenseReceipt {
