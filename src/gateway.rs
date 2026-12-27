@@ -39,8 +39,9 @@ use hyper_util::rt::TokioIo;
 use ring::digest::{Context as Sha256Context, SHA256};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -259,9 +260,8 @@ pub fn build_tls_connector(custom_ca_pem: Option<&[u8]>) -> Result<TlsConnector>
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     if let Some(pem_bytes) = custom_ca_pem {
-        let mut reader = Cursor::new(pem_bytes);
-        let certs =
-            rustls_pemfile::certs(&mut reader).collect::<std::result::Result<Vec<_>, _>>()?;
+        let certs = CertificateDer::pem_slice_iter(pem_bytes)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         if certs.is_empty() {
             return Err(anyhow!("custom_ca_pem contains zero valid certificates"));
         }

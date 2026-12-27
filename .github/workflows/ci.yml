@@ -5,23 +5,36 @@ on:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
+      - name: Verify zero Python files
+        run: |
+          if find . -not -path './.git/*' -not -path './target/*' -not -path './formal/target/*' -name '*.py' | grep -q .; then
+            echo "Python files are forbidden in this repository"
+            exit 1
+          fi
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path formal/Cargo.toml --all -- --check
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path formal/Cargo.toml --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --manifest-path formal/Cargo.toml
