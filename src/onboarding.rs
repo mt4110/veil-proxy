@@ -870,7 +870,7 @@ pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorRe
             .split(',')
             .filter(|s| !s.is_empty())
             .collect();
-        let bpf_lsm_active = lsm_list.iter().any(|&x| x == "bpf");
+        let bpf_lsm_active = lsm_list.contains(&"bpf");
         let btf_present = Path::new("/sys/kernel/btf/vmlinux").exists();
         if bpf_lsm_active && btf_present {
             checks.push(DoctorCheck {
