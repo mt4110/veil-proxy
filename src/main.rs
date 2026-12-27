@@ -22,6 +22,7 @@ use veil_proxy::gateway::{
 };
 use veil_proxy::keeper::render_whitelist_profile;
 use veil_proxy::lv12_soak::{run_lv12_soak_suite, Lv12SoakOptions};
+use veil_proxy::lv13_deception::{run_lv13_deception_suite, Lv13DeceptionOptions};
 use veil_proxy::mcp::{McpGate, McpGateConfig};
 use veil_proxy::onboarding::{
     run_doctor, run_init, run_lv12_m1_ops_suite, run_lv9_m2_suite, InitOptions,
@@ -149,6 +150,19 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Execute Lv 13 Active Deception (veil-lure canary -> 4-layer closed-loop Kill-Switch) suite (P-01/P-02)
+    Lv13DeceptionSuite {
+        #[arg(long, default_value = "/tmp/veil-proxy-lv13-deception")]
+        work_dir: PathBuf,
+        #[arg(long)]
+        lure_bin: Option<PathBuf>,
+        #[arg(long)]
+        tell_bin: Option<PathBuf>,
+        #[arg(long)]
+        amnesia_bin: Option<PathBuf>,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Execute Lv 12 M3 4-layer simultaneous E2E Soak & Chaos suite (N-04)
     Lv12SoakSuite {
@@ -722,6 +736,34 @@ async fn main() -> Result<()> {
                 results.insert(label.to_string(), serde_json::Value::String(res));
             }
             println!("{}", serde_json::to_string_pretty(&results)?);
+        }
+        Commands::Lv13DeceptionSuite {
+            work_dir,
+            lure_bin,
+            tell_bin,
+            amnesia_bin,
+            json_out,
+        } => {
+            let rep = run_lv13_deception_suite(&Lv13DeceptionOptions {
+                work_dir,
+                lure_bin,
+                tell_bin,
+                amnesia_bin,
+            })
+            .await?;
+            let json = serde_json::to_string_pretty(&rep)?;
+            if let Some(out) = json_out {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out, &json)?;
+            }
+            println!("{json}");
+            if !rep.all_passed {
+                return Err(anyhow!(
+                    "Lv 13 lv13-deception-suite failed one or more assertions"
+                ));
+            }
         }
         Commands::Lv12SoakSuite {
             work_dir,

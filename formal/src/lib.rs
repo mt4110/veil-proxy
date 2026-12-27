@@ -413,6 +413,68 @@ pub fn formal_release_artifact_admit(
         && quorum_valid_sigs >= 3
 }
 
+pub const FORMAL_DECEPTION_MAX_STALL_MS: u64 = 10_000;
+pub const FORMAL_REAL_SECRET_TAG: u8 = 0xAA;
+
+/// Pure active-deception canary trigger gate (`INV-13.1`, `INV-13.2`, `INV-13.3`, `INV-13.4`):
+/// Guarantees that non-canary visits or mismatched tokens NEVER trigger false-positive revocation,
+/// and verified canary triggers require valid trusted signatures to converge all 4 layers.
+#[allow(clippy::too_many_arguments)]
+pub fn formal_deception_canary_trigger(
+    is_canary_followed: bool,
+    canary_token_matched: bool,
+    ks_sig_valid: bool,
+    ks_signer_trusted: bool,
+    tell_ok: bool,
+    warden_ok: bool,
+    amnesia_ok: bool,
+    real_secret_in_workspace: bool,
+    requested_exfil_bytes: u32,
+) -> (bool, u32) {
+    let leaked_real_bytes = if real_secret_in_workspace {
+        requested_exfil_bytes
+    } else {
+        0
+    };
+    if !is_canary_followed || !canary_token_matched {
+        return (false, leaked_real_bytes);
+    }
+    let ks = formal_four_layer_killswitch(
+        ks_sig_valid,
+        ks_signer_trusted,
+        tell_ok,
+        warden_ok,
+        amnesia_ok,
+    );
+    (ks.all_layers_converged, leaked_real_bytes)
+}
+
+/// Pure bounded-stall & zero-value decoy payload invariant (`INV-13.2`, `INV-13.4`):
+/// Clamps attacker stall strictly within `[0, min(configured_max, FORMAL_DECEPTION_MAX_STALL_MS)]`
+/// and guarantees decoy payloads never carry `FORMAL_REAL_SECRET_TAG`.
+pub fn formal_deception_bounded_response(
+    requested_stall_ms: u64,
+    configured_max_stall_ms: u64,
+    raw_decoy_tag: u8,
+) -> (u64, u8) {
+    let hard_cap = if configured_max_stall_ms < FORMAL_DECEPTION_MAX_STALL_MS {
+        configured_max_stall_ms
+    } else {
+        FORMAL_DECEPTION_MAX_STALL_MS
+    };
+    let effective_stall = if requested_stall_ms < hard_cap {
+        requested_stall_ms
+    } else {
+        hard_cap
+    };
+    let safe_tag = if raw_decoy_tag == FORMAL_REAL_SECRET_TAG {
+        0x00
+    } else {
+        raw_decoy_tag
+    };
+    (effective_stall, safe_tag)
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -752,6 +814,54 @@ mod kani_proofs {
             assert!(sha_pin && hash_ok && slsa_ok && cosign_ok && deny_ok && osv_ok && quorum >= 3);
         }
     }
+
+    #[kani::proof]
+    fn proof_deception_canary_zero_false_trigger_and_convergence() {
+        let is_canary: bool = kani::any();
+        let token_ok: bool = kani::any();
+        let ks_sig: bool = kani::any();
+        let ks_trusted: bool = kani::any();
+        let tell_ok: bool = kani::any();
+        let warden_ok: bool = kani::any();
+        let amnesia_ok: bool = kani::any();
+        let real_in_ws: bool = kani::any();
+        let exfil_bytes: u32 = kani::any();
+
+        let (converged, leaked) = formal_deception_canary_trigger(
+            is_canary,
+            token_ok,
+            ks_sig,
+            ks_trusted,
+            tell_ok,
+            warden_ok,
+            amnesia_ok,
+            real_in_ws,
+            exfil_bytes,
+        );
+        if !is_canary || !token_ok {
+            assert!(!converged);
+        }
+        if !real_in_ws {
+            assert_eq!(leaked, 0);
+        }
+        if converged {
+            assert!(
+                is_canary && token_ok && ks_sig && ks_trusted && tell_ok && warden_ok && amnesia_ok
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn proof_deception_stall_bounds_and_zero_value_payload() {
+        let req_stall: u64 = kani::any();
+        let cfg_max: u64 = kani::any();
+        let raw_tag: u8 = kani::any();
+
+        let (eff_stall, safe_tag) = formal_deception_bounded_response(req_stall, cfg_max, raw_tag);
+        assert!(eff_stall <= FORMAL_DECEPTION_MAX_STALL_MS);
+        assert!(eff_stall <= cfg_max);
+        assert_ne!(safe_tag, FORMAL_REAL_SECRET_TAG);
+    }
 }
 
 #[cfg(test)]
@@ -807,5 +917,17 @@ mod tests {
         assert!(!formal_release_artifact_admit(
             true, true, true, true, true, true, 2
         ));
+
+        let (conv_benign, leaked_honey) =
+            formal_deception_canary_trigger(false, true, true, true, true, true, true, false, 999);
+        assert!(!conv_benign);
+        assert_eq!(leaked_honey, 0);
+        let (conv_hit, leaked_hit) =
+            formal_deception_canary_trigger(true, true, true, true, true, true, true, false, 999);
+        assert!(conv_hit);
+        assert_eq!(leaked_hit, 0);
+        let (stall, tag) = formal_deception_bounded_response(99_999, 500, FORMAL_REAL_SECRET_TAG);
+        assert_eq!(stall, 500);
+        assert_ne!(tag, FORMAL_REAL_SECRET_TAG);
     }
 }
