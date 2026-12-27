@@ -31,8 +31,9 @@ use hyper_util::rt::TokioIo;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
 use rustls::pki_types::ServerName;
 use rustls::ServerConfig;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -129,12 +130,10 @@ fn generate_ephemeral_loopback_tls() -> Result<EphemeralTlsMaterial> {
 
     let leaf_pem = leaf_cert.pem();
     let leaf_key_pem = leaf_key.serialize_pem();
-    let mut cert_reader = Cursor::new(leaf_pem.as_bytes());
-    let cert_chain =
-        rustls_pemfile::certs(&mut cert_reader).collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut key_reader = Cursor::new(leaf_key_pem.as_bytes());
-    let priv_key = rustls_pemfile::private_key(&mut key_reader)?
-        .ok_or_else(|| anyhow!("missing leaf private key"))?;
+    let cert_chain = CertificateDer::pem_slice_iter(leaf_pem.as_bytes())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let priv_key = PrivateKeyDer::from_pem_slice(leaf_key_pem.as_bytes())
+        .map_err(|e| anyhow!("missing or invalid leaf private key: {e}"))?;
 
     let server_config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?

@@ -8,6 +8,7 @@ use crate::config::ProxyConfigFile;
 use crate::gateway::{spawn_gateway, GatewayConfig, GatewayState, UpstreamTlsConfig};
 use crate::mcp::{McpGate, McpGateConfig};
 use crate::memory_pin::{MemoryPolicyGuard, PolicyPinManifest};
+use crate::os_policy::{EnforcementMode, OsDefensePolicyV1};
 use crate::persistence::{sha256_hex, BudgetPolicy, PersistentStateStore};
 use crate::scanner::{
     RuleProfile, ScannerEngine, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH,
@@ -32,7 +33,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -104,6 +105,70 @@ pub struct Lv9M2SuiteReport {
     pub all_passed: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Lv12M1OpsReport {
+    pub schema_version: String,
+    pub os: String,
+    pub arch: String,
+    pub init_generated_count: usize,
+    pub init_generated_os_policy: bool,
+    pub doctor_clean_healthy: bool,
+    pub doctor_os_checks_present: usize,
+    pub doctor_caught_tampered_os_policy: bool,
+    pub doctor_caught_expired_os_policy: bool,
+    pub doctor_caught_port_mismatch: bool,
+    pub doctor_caught_workload_mismatch: bool,
+    pub doctor_caught_missing_required_os_policy: bool,
+    pub legacy_toml_backward_compatible: bool,
+    pub all_passed: bool,
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_landlock_abi() -> i64 {
+    // Linux UAPI syscall number for `landlock_create_ruleset` is 444 across x86_64 and aarch64.
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    // SAFETY: Passing NULL attr with size 0 and LANDLOCK_CREATE_RULESET_VERSION is a read-only
+    // kernel query defined by Linux Landlock UAPI that returns the ABI version or -1 on error.
+    unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        ) as i64
+    }
+}
+
+fn find_companion_binary(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() {
+                #[cfg(unix)]
+                {
+                    if (meta.permissions().mode() & 0o111) != 0 {
+                        return Some(cand);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn write_file_mode(path: &Path, bytes: &[u8], mode: u32, force: bool) -> Result<()> {
     if path.exists() && !force {
         return Err(anyhow!(
@@ -144,6 +209,7 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
     let certs_dir = opts.dir.join("certs");
     let deploy_dir = opts.dir.join("deploy");
     let audit_dir = opts.dir.join("audit");
+    let policy_dir = opts.dir.join("policy");
 
     for (d, mode) in [
         (&state_dir, 0o700u32),
@@ -151,6 +217,7 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
         (&certs_dir, 0o700u32),
         (&audit_dir, 0o700u32),
         (&deploy_dir, 0o755u32),
+        (&policy_dir, 0o755u32),
     ] {
         if !d.exists() {
             #[cfg(unix)]
@@ -227,6 +294,44 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
         opts.force,
     )?;
 
+    // 3b. Unified Ed25519-signed OS Defense Policy (`veil-os-policy-v1`, 30-day TTL)
+    let now_ms = current_unix_ms();
+    let mut os_policy = OsDefensePolicyV1 {
+        policy_version: 1,
+        policy_id: format!("{}-os-policy-v1", opts.workload_id),
+        workload_id: opts.workload_id.clone(),
+        enforcement_mode: EnforcementMode::Enforce,
+        expires_at_ms: now_ms.saturating_add(30u64 * 24 * 3600 * 1000),
+        allowed_proxy_tcp_ports: vec![opts.listen_addr.port()],
+        fs_ro_paths: vec![
+            "/usr".to_string(),
+            "/lib".to_string(),
+            "/bin".to_string(),
+            "/etc/ssl".to_string(),
+        ],
+        fs_cow_roots: vec![opts.dir.display().to_string()],
+        denied_sensitive_paths: vec![
+            "~/.ssh".to_string(),
+            "~/.aws".to_string(),
+            "~/.gnupg".to_string(),
+            "~/Library/Keychains".to_string(),
+            "/var/run/secrets".to_string(),
+        ],
+        allowed_exec_identities: Vec::new(),
+        amnesia_max_ciphertext_bytes: 64 * 1024 * 1024,
+        amnesia_timeout_secs: 300,
+        signer_id: "owner-root-ed25519".to_string(),
+        signature_hex: String::new(),
+    };
+    os_policy.sign_in_place(&owner_kp);
+    let os_policy_path = policy_dir.join("os-defense-policy.v1.json");
+    write_file_mode(
+        &os_policy_path,
+        serde_json::to_string_pretty(&os_policy)?.as_bytes(),
+        0o644,
+        opts.force,
+    )?;
+
     // 4. Safe-by-default `veil-proxy.toml`
     let allow_http_loopback = opts.upstream_url.starts_with("http://127.0.0.1")
         || opts.upstream_url.starts_with("http://localhost");
@@ -261,7 +366,12 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
             "enable_stealth_and_budget = true\n\n",
             "[telemetry]\n",
             "siem_log_path = \"{siem_log}\"\n",
-            "siem_format = \"otel_json\"\n"
+            "siem_format = \"otel_json\"\n\n",
+            "[os_defense]\n",
+            "policy_path = \"{os_policy}\"\n",
+            "require_signed_policy = true\n",
+            "preferred_linux_backend = \"sandlock\"\n",
+            "aegis_mode = \"audit_only_notify\"\n"
         ),
         listen = opts.listen_addr,
         workload = opts.workload_id,
@@ -270,6 +380,7 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
         pin_store = state_dir.join("mcp-pins.json").display(),
         state_dir = state_dir.display(),
         siem_log = audit_dir.join("veil-proxy.otel.jsonl").display(),
+        os_policy = os_policy_path.display(),
     );
     let config_path = opts.dir.join("veil-proxy.toml");
     // Validate our own generated config before writing!
@@ -361,6 +472,7 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
         &ca_key_path,
         &agents_md_path,
         &manifest_path,
+        &os_policy_path,
         &systemd_path,
         &launchd_path,
         &compose_path,
@@ -599,6 +711,315 @@ pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorRe
         remediation: None,
     });
 
+    // 7. Signed OS Defense Policy (`veil-os-policy-v1`) integrity, expiry, and port/workload binding
+    let configured_policy_path = loaded_cfg
+        .as_ref()
+        .and_then(|c| c.os_defense.policy_path.clone());
+    let require_signed_policy = loaded_cfg
+        .as_ref()
+        .map(|c| c.os_defense.require_signed_policy)
+        .unwrap_or(false);
+    let os_policy_path = configured_policy_path
+        .clone()
+        .unwrap_or_else(|| dir.join("policy/os-defense-policy.v1.json"));
+
+    if os_policy_path.exists() && pub_key_path.exists() {
+        let verify_res = (|| -> Result<OsDefensePolicyV1> {
+            let pub_hex = fs::read_to_string(&pub_key_path)?;
+            let pub_bytes = hex::decode(pub_hex.trim())?;
+            let pol: OsDefensePolicyV1 =
+                serde_json::from_str(&fs::read_to_string(&os_policy_path)?)?;
+            let mut trusted = BTreeMap::new();
+            trusted.insert("owner-root-ed25519".to_string(), pub_bytes);
+            pol.verify(&trusted, current_unix_ms())?;
+            if let Some(cfg) = &loaded_cfg {
+                let expected_port = cfg.server.listen_addr.port();
+                if !pol.allowed_proxy_tcp_ports.contains(&expected_port) {
+                    return Err(anyhow!(
+                        "policy allowed_proxy_tcp_ports {:?} does not include proxy listen port {}",
+                        pol.allowed_proxy_tcp_ports,
+                        expected_port
+                    ));
+                }
+                if pol.workload_id != cfg.server.workload_id {
+                    return Err(anyhow!(
+                        "policy workload_id `{}` != config workload_id `{}`",
+                        pol.workload_id,
+                        cfg.server.workload_id
+                    ));
+                }
+            }
+            Ok(pol)
+        })();
+        match verify_res {
+            Ok(pol) => checks.push(DoctorCheck {
+                id: "os_policy_integrity".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "signed veil-os-policy-v1 valid: id={}, mode={:?}, ports={:?}",
+                    pol.policy_id, pol.enforcement_mode, pol.allowed_proxy_tcp_ports
+                ),
+                remediation: None,
+            }),
+            Err(e) => checks.push(DoctorCheck {
+                id: "os_policy_integrity".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("os-defense-policy verification failed: {e}"),
+                remediation: Some(
+                    "Re-sign policy/os-defense-policy.v1.json with owner key and match server.listen_addr/workload_id."
+                        .into(),
+                ),
+            }),
+        }
+    } else if configured_policy_path.is_some() && require_signed_policy {
+        checks.push(DoctorCheck {
+            id: "os_policy_integrity".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "required signed OS defense policy missing at {}",
+                os_policy_path.display()
+            ),
+            remediation: Some(
+                "Run `veil-proxy init --force` or restore policy/os-defense-policy.v1.json.".into(),
+            ),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            id: "os_policy_integrity".to_string(),
+            status: CheckStatus::Warn,
+            detail: "policy/os-defense-policy.v1.json not initialized (legacy workspace)"
+                .to_string(),
+            remediation: Some("Run `veil-proxy init` to generate signed veil-os-policy-v1.".into()),
+        });
+    }
+
+    // 8. Unprivileged OS Sandbox Readiness (Linux Landlock/Sandlock vs macOS Strict Seatbelt)
+    #[cfg(target_os = "linux")]
+    {
+        let abi = probe_linux_landlock_abi();
+        let userns_restricted =
+            fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+        if abi >= 4 {
+            checks.push(DoctorCheck {
+                id: "os_sandlock_or_seatbelt_posture".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "linux sandlock ready: landlock_abi=v{abi} (FS+TCP), apparmor_restrict_unprivileged_userns={userns_restricted:?}"
+                ),
+                remediation: None,
+            });
+        } else if abi >= 1 {
+            checks.push(DoctorCheck {
+                id: "os_sandlock_or_seatbelt_posture".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "linux landlock_abi=v{abi} (< v4: FS confinement available, TCP port restriction requires ABI v4+)"
+                ),
+                remediation: Some("Upgrade to Linux >= 6.7 for Landlock TCP confinement.".into()),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "os_sandlock_or_seatbelt_posture".to_string(),
+                status: CheckStatus::Warn,
+                detail: "linux Landlock unavailable in running kernel".to_string(),
+                remediation: Some(
+                    "Enable CONFIG_SECURITY_LANDLOCK and add landlock to lsm=.".into(),
+                ),
+            });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sandbox-exec").exists() {
+            checks.push(DoctorCheck {
+                id: "os_sandlock_or_seatbelt_posture".to_string(),
+                status: CheckStatus::Pass,
+                detail: "macos strict Seatbelt ready: /usr/bin/sandbox-exec available".to_string(),
+                remediation: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "os_sandlock_or_seatbelt_posture".to_string(),
+                status: CheckStatus::Warn,
+                detail: "macos /usr/bin/sandbox-exec not found".to_string(),
+                remediation: Some("Verify macOS system binary integrity.".into()),
+            });
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        checks.push(DoctorCheck {
+            id: "os_sandlock_or_seatbelt_posture".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "os sandbox probe not implemented for {}",
+                std::env::consts::OS
+            ),
+            remediation: None,
+        });
+    }
+
+    // 9. Privileged Kernel Enforcement / macOS Aegis Bridge Posture (no silent degradation)
+    #[cfg(target_os = "linux")]
+    {
+        let lsm_raw = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+        let lsm_list: Vec<&str> = lsm_raw
+            .trim()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let bpf_lsm_active = lsm_list.contains(&"bpf");
+        let btf_present = Path::new("/sys/kernel/btf/vmlinux").exists();
+        if bpf_lsm_active && btf_present {
+            checks.push(DoctorCheck {
+                id: "os_ebpf_lsm_or_aegis_posture".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "linux ebpf_lsm ready: bpf active in /sys/kernel/security/lsm ({}), btf_present=true",
+                    lsm_raw.trim()
+                ),
+                remediation: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "os_ebpf_lsm_or_aegis_posture".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "linux ebpf_lsm unavailable: bpf_lsm_active={bpf_lsm_active}, btf_present={btf_present} (degrades to sandlock/cgroup; veil-warden LSM mode fails closed)"
+                ),
+                remediation: Some(
+                    "Boot kernel with `bpf` in `lsm=` and CONFIG_DEBUG_INFO_BTF=y to enable veil-warden eBPF LSM."
+                        .into(),
+                ),
+            });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let aegis_mode = loaded_cfg
+            .as_ref()
+            .map(|c| c.os_defense.aegis_mode.as_str())
+            .unwrap_or("audit_only_notify");
+        if aegis_mode == "audit_only_notify" {
+            checks.push(DoctorCheck {
+                id: "os_ebpf_lsm_or_aegis_posture".to_string(),
+                status: CheckStatus::Pass,
+                detail:
+                    "macos aegis bridge posture: audit_only_notify (zero PF invocations guaranteed)"
+                        .to_string(),
+                remediation: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "os_ebpf_lsm_or_aegis_posture".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "macos aegis bridge posture: {aegis_mode} (verify isolated Mac M3/M4 acceptance before enabling PF enforcement)"
+                ),
+                remediation: Some(
+                    "Keep aegis_mode = \"audit_only_notify\" until physical Mac acceptance completes."
+                        .into(),
+                ),
+            });
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        checks.push(DoctorCheck {
+            id: "os_ebpf_lsm_or_aegis_posture".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "kernel LSM / Aegis check not applicable on {}",
+                std::env::consts::OS
+            ),
+            remediation: None,
+        });
+    }
+
+    // 10. Ephemeral Encrypted Workspace (`veil-amnesia`) Readiness
+    #[cfg(target_os = "linux")]
+    {
+        let fuse_present = Path::new("/dev/fuse").exists();
+        let swap_active = fs::read_to_string("/proc/swaps")
+            .map(|s| s.lines().count() > 1)
+            .unwrap_or(false);
+        if fuse_present && !swap_active {
+            checks.push(DoctorCheck {
+                id: "os_amnesia_fuse_posture".to_string(),
+                status: CheckStatus::Pass,
+                detail: "linux veil-amnesia ready: /dev/fuse present, swap_active=false (strict_host_eligible=true)".to_string(),
+                remediation: None,
+            });
+        } else if fuse_present {
+            checks.push(DoctorCheck {
+                id: "os_amnesia_fuse_posture".to_string(),
+                status: CheckStatus::Warn,
+                detail: "linux /dev/fuse present, but swap_active=true (strict_host_eligible=false for veil-amnesia)".to_string(),
+                remediation: Some("Disable swap or pass explicit synthetic-lab override when running veil-amnesia.".into()),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "os_amnesia_fuse_posture".to_string(),
+                status: CheckStatus::Warn,
+                detail: "linux /dev/fuse not found (veil-amnesia FUSE mounts unavailable)"
+                    .to_string(),
+                remediation: Some("Load the fuse kernel module or grant /dev/fuse access.".into()),
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        checks.push(DoctorCheck {
+            id: "os_amnesia_fuse_posture".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{} host: in-process memory zeroization active (/dev/fuse mounts require Linux)",
+                std::env::consts::OS
+            ),
+            remediation: None,
+        });
+    }
+
+    // 11. Companion Defense CLI Discovery (`veil-tell`, `veil-warden`, `veil-amnesia`)
+    let expected_companions: &[&str] = if cfg!(target_os = "linux") {
+        &["veil-tell", "veil-warden", "veil-amnesia"]
+    } else {
+        &["veil-tell"]
+    };
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for &bin in expected_companions {
+        if let Some(p) = find_companion_binary(bin) {
+            found.push(format!("{bin}={}", p.display()));
+        } else {
+            missing.push(bin);
+        }
+    }
+    if missing.is_empty() {
+        checks.push(DoctorCheck {
+            id: "companion_tools_readiness".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!("all companion CLIs found on PATH: {}", found.join(", ")),
+            remediation: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            id: "companion_tools_readiness".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "companion CLIs found=[{}], missing=[{}]",
+                found.join(", "),
+                missing.join(", ")
+            ),
+            remediation: Some(
+                "Install signed release binaries (verified via SHA256SUMS + .sigstore.json) onto PATH for full multi-layer enforcement."
+                    .into(),
+            ),
+        });
+    }
+
     let passed_count = checks
         .iter()
         .filter(|c| c.status == CheckStatus::Pass)
@@ -826,7 +1247,7 @@ pub async fn run_lv9_m2_suite(work_dir: &Path) -> Result<Lv9M2SuiteReport> {
     let siem_contains_raw_secret =
         otel_raw.contains(synthetic_secret) || cef_raw.contains(synthetic_secret);
 
-    let all_passed = init_rep.generated_files.len() == 10
+    let all_passed = init_rep.generated_files.len() == 11
         && doctor_clean_healthy
         && doctor_caught_bad_key_perms
         && doctor_caught_tampered_agents_md
@@ -855,4 +1276,162 @@ pub async fn run_lv9_m2_suite(work_dir: &Path) -> Result<Lv9M2SuiteReport> {
         siem_contains_raw_secret,
         all_passed,
     })
+}
+
+/// End-to-end verification suite for Lv 12 M1 (`N-01`): `init`/`doctor` OS defense layer integration
+/// + signed `OsDefensePolicyV1` negative controls (tamper, expiry, port mismatch, workload mismatch, missing).
+pub fn run_lv12_m1_ops_suite(work_dir: &Path) -> Result<Lv12M1OpsReport> {
+    let ws = work_dir.join("lv12-m1-ops-ws");
+    let _ = fs::remove_dir_all(&ws);
+
+    let init_rep = run_init(&InitOptions {
+        dir: ws.clone(),
+        listen_addr: "127.0.0.1:18080".parse()?,
+        upstream_url: "https://api.example.invalid".to_string(),
+        workload_id: "lv12-m1-agent".to_string(),
+        force: true,
+    })?;
+    let init_generated_os_policy = init_rep
+        .generated_files
+        .contains_key("policy/os-defense-policy.v1.json");
+
+    let clean_doc = run_doctor(&ws, None)?;
+    let os_check_ids = [
+        "os_policy_integrity",
+        "os_sandlock_or_seatbelt_posture",
+        "os_ebpf_lsm_or_aegis_posture",
+        "os_amnesia_fuse_posture",
+        "companion_tools_readiness",
+    ];
+    let doctor_os_checks_present = os_check_ids
+        .iter()
+        .filter(|id| clean_doc.checks.iter().any(|c| c.id == **id))
+        .count();
+    let doctor_clean_healthy = clean_doc.healthy
+        && clean_doc.fail_count == 0
+        && clean_doc
+            .checks
+            .iter()
+            .any(|c| c.id == "os_policy_integrity" && c.status == CheckStatus::Pass);
+
+    let pol_path = ws.join("policy/os-defense-policy.v1.json");
+    let orig_pol_raw = fs::read_to_string(&pol_path)?;
+    let orig_pol: OsDefensePolicyV1 = serde_json::from_str(&orig_pol_raw)?;
+    let owner_pkcs8 = fs::read(ws.join("keys/owner.ed25519.pkcs8"))?;
+    let owner_kp = Ed25519KeyPair::from_pkcs8(&owner_pkcs8)
+        .map_err(|_| anyhow!("owner pkcs8 parse failed"))?;
+
+    // Negative Control 1: unsigned 1-field tamper (add port 443 without re-signing)
+    let mut tampered = orig_pol.clone();
+    tampered.allowed_proxy_tcp_ports.push(443);
+    fs::write(&pol_path, serde_json::to_string_pretty(&tampered)?)?;
+    let d_tamper = run_doctor(&ws, None)?;
+    let doctor_caught_tampered_os_policy = !d_tamper.healthy
+        && d_tamper
+            .checks
+            .iter()
+            .any(|c| c.id == "os_policy_integrity" && c.status == CheckStatus::Fail);
+
+    // Negative Control 2: validly signed but expired policy
+    let mut expired = orig_pol.clone();
+    expired.expires_at_ms = 1;
+    expired.sign_in_place(&owner_kp);
+    fs::write(&pol_path, serde_json::to_string_pretty(&expired)?)?;
+    let d_expired = run_doctor(&ws, None)?;
+    let doctor_caught_expired_os_policy = !d_expired.healthy
+        && d_expired
+            .checks
+            .iter()
+            .any(|c| c.id == "os_policy_integrity" && c.status == CheckStatus::Fail);
+
+    // Negative Control 3: validly signed policy whose allowed port does not match proxy listen_addr
+    let mut bad_port = orig_pol.clone();
+    bad_port.allowed_proxy_tcp_ports = vec![19999];
+    bad_port.sign_in_place(&owner_kp);
+    fs::write(&pol_path, serde_json::to_string_pretty(&bad_port)?)?;
+    let d_port = run_doctor(&ws, None)?;
+    let doctor_caught_port_mismatch = !d_port.healthy
+        && d_port
+            .checks
+            .iter()
+            .any(|c| c.id == "os_policy_integrity" && c.status == CheckStatus::Fail);
+
+    // Negative Control 4: validly signed policy whose workload_id disagrees with config
+    let mut bad_workload = orig_pol.clone();
+    bad_workload.workload_id = "other-agent".to_string();
+    bad_workload.sign_in_place(&owner_kp);
+    fs::write(&pol_path, serde_json::to_string_pretty(&bad_workload)?)?;
+    let d_wl = run_doctor(&ws, None)?;
+    let doctor_caught_workload_mismatch = !d_wl.healthy
+        && d_wl
+            .checks
+            .iter()
+            .any(|c| c.id == "os_policy_integrity" && c.status == CheckStatus::Fail);
+
+    // Negative Control 5: missing policy file when require_signed_policy = true
+    fs::remove_file(&pol_path)?;
+    let d_missing = run_doctor(&ws, None)?;
+    let doctor_caught_missing_required_os_policy = !d_missing.healthy
+        && d_missing
+            .checks
+            .iter()
+            .any(|c| c.id == "os_policy_integrity" && c.status == CheckStatus::Fail);
+
+    // Restore original signed policy
+    fs::write(&pol_path, &orig_pol_raw)?;
+
+    // Backward compatibility: legacy veil-proxy.toml without [os_defense]
+    let legacy_toml = r#"
+[server]
+listen_addr = "127.0.0.1:18080"
+[upstream]
+base_url = "https://api.example.invalid"
+"#;
+    let legacy_toml_backward_compatible = ProxyConfigFile::parse_toml(legacy_toml)
+        .map(|c| {
+            c.os_defense.policy_path.is_none()
+                && c.os_defense.preferred_linux_backend == "sandlock"
+                && c.os_defense.aegis_mode == "audit_only_notify"
+        })
+        .unwrap_or(false);
+
+    let all_passed = init_rep.generated_files.len() == 11
+        && init_generated_os_policy
+        && doctor_clean_healthy
+        && doctor_os_checks_present == 5
+        && doctor_caught_tampered_os_policy
+        && doctor_caught_expired_os_policy
+        && doctor_caught_port_mismatch
+        && doctor_caught_workload_mismatch
+        && doctor_caught_missing_required_os_policy
+        && legacy_toml_backward_compatible;
+
+    Ok(Lv12M1OpsReport {
+        schema_version: "lv12-m1-os-defense-ops-v1".to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        init_generated_count: init_rep.generated_files.len(),
+        init_generated_os_policy,
+        doctor_clean_healthy,
+        doctor_os_checks_present,
+        doctor_caught_tampered_os_policy,
+        doctor_caught_expired_os_policy,
+        doctor_caught_port_mismatch,
+        doctor_caught_workload_mismatch,
+        doctor_caught_missing_required_os_policy,
+        legacy_toml_backward_compatible,
+        all_passed,
+    })
+}
+
+#[cfg(test)]
+mod lv12_m1_tests {
+    use super::*;
+
+    #[test]
+    fn lv12_m1_os_defense_ops_suite_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let rep = run_lv12_m1_ops_suite(dir.path()).unwrap();
+        assert!(rep.all_passed, "{rep:#?}");
+    }
 }

@@ -21,8 +21,11 @@ use veil_proxy::gateway::{
     spawn_gateway, GatewayConfig, GatewayState, IndependentHttpSink, UpstreamTlsConfig,
 };
 use veil_proxy::keeper::render_whitelist_profile;
+use veil_proxy::lv12_soak::{run_lv12_soak_suite, Lv12SoakOptions};
 use veil_proxy::mcp::{McpGate, McpGateConfig};
-use veil_proxy::onboarding::{run_doctor, run_init, run_lv9_m2_suite, InitOptions};
+use veil_proxy::onboarding::{
+    run_doctor, run_init, run_lv12_m1_ops_suite, run_lv9_m2_suite, InitOptions,
+};
 use veil_proxy::os_policy::run_lv10_m3_l05_suite;
 use veil_proxy::persistence::{BudgetPolicy, PersistentStateStore};
 use veil_proxy::scanner::{
@@ -34,6 +37,7 @@ use veil_proxy::vsock::{run_vsock_bridge, run_vsock_guest_probe, VMADDR_CID_HOST
 #[derive(Parser)]
 #[command(
     name = "veil-proxy",
+    version,
     about = "Resident pure-Rust HTTPS/SSE/MCP DLP proxy with cross-session taint/budget tracking, stealth split reconstruction, credential brokering, veil-amnesia, and Anti-ESR BFT anchoring"
 )]
 struct Cli {
@@ -145,6 +149,28 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Execute Lv 12 M3 4-layer simultaneous E2E Soak & Chaos suite (N-04)
+    Lv12SoakSuite {
+        #[arg(long, default_value = "/tmp/veil-proxy-lv12-soak")]
+        work_dir: PathBuf,
+        #[arg(long)]
+        tell_bin: Option<PathBuf>,
+        #[arg(long)]
+        amnesia_bin: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        cycles: usize,
+        #[arg(long, default_value_t = 60)]
+        requests_per_cycle: usize,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// Execute Lv 12 M1 OS defense layer init/doctor integration & negative-control suite (N-01)
+    Lv12M1OpsSuite {
+        #[arg(long, default_value = "/tmp/veil-proxy-lv12-m1")]
+        work_dir: PathBuf,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Execute Lv 11 Aegis loose-coupled NOTIFY observation, SE & PF Kill-Switch bridge suite
     Lv11AegisBridgeSuite {
@@ -696,6 +722,57 @@ async fn main() -> Result<()> {
                 results.insert(label.to_string(), serde_json::Value::String(res));
             }
             println!("{}", serde_json::to_string_pretty(&results)?);
+        }
+        Commands::Lv12SoakSuite {
+            work_dir,
+            tell_bin,
+            amnesia_bin,
+            cycles,
+            requests_per_cycle,
+            json_out,
+        } => {
+            let rep = run_lv12_soak_suite(&Lv12SoakOptions {
+                work_dir,
+                tell_bin,
+                amnesia_bin,
+                cycles,
+                requests_per_cycle,
+            })
+            .await?;
+            let json = serde_json::to_string_pretty(&rep)?;
+            if let Some(out) = json_out {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out, &json)?;
+            }
+            println!("{json}");
+            if !rep.all_passed {
+                return Err(anyhow!(
+                    "Lv 12 M3 lv12-soak-suite failed one or more assertions"
+                ));
+            }
+        }
+        Commands::Lv12M1OpsSuite { work_dir, json_out } => {
+            let run_dir = work_dir.join("veil-proxy-lv12-m1-run");
+            if run_dir.exists() {
+                let _ = fs::remove_dir_all(&run_dir);
+            }
+            fs::create_dir_all(&run_dir)?;
+            let rep = run_lv12_m1_ops_suite(&run_dir)?;
+            let json = serde_json::to_string_pretty(&rep)?;
+            if let Some(out) = json_out {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out, &json)?;
+            }
+            println!("{json}");
+            if !rep.all_passed {
+                return Err(anyhow!(
+                    "Lv 12 M1 lv12-m1-ops-suite failed one or more assertions"
+                ));
+            }
         }
         Commands::Lv11AegisBridgeSuite { json_out } => {
             let report = run_lv11_aegis_bridge_suite()?;
