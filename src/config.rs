@@ -45,6 +45,10 @@ pub struct ServerSection {
     pub local_auth_token_env: Option<String>,
     #[serde(default = "default_workload_id")]
     pub workload_id: String,
+    #[serde(default)]
+    pub reuse_port: bool,
+    #[serde(default = "default_graceful_shutdown_secs")]
+    pub graceful_shutdown_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -247,6 +251,9 @@ fn default_true() -> bool {
 }
 fn default_workload_id() -> String {
     "default-workload".to_string()
+}
+fn default_graceful_shutdown_secs() -> u64 {
+    5
 }
 fn default_profile() -> RuleProfile {
     RuleProfile::GatewayStrict
