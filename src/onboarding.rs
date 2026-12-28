@@ -491,6 +491,42 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
     })
 }
 
+/// Resolve the effective workspace directory for `veil-proxy doctor`.
+///
+/// Priority:
+/// 1. Explicit `--dir <DIR>` when supplied.
+/// 2. Parent directory of `--config <PATH>` when `--dir` is omitted (so `veil-proxy init --dir <TMP>`
+///    followed immediately by `veil-proxy doctor --config <TMP>/veil-proxy.toml` resolves `<TMP>`).
+/// 3. Default `./veil-proxy-home`.
+pub fn resolve_doctor_workspace_dir(dir_opt: Option<&Path>, config_opt: Option<&Path>) -> PathBuf {
+    if let Some(d) = dir_opt {
+        return d.to_path_buf();
+    }
+    if let Some(cfg) = config_opt {
+        if let Some(parent) = cfg.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+        return PathBuf::from(".");
+    }
+    PathBuf::from("./veil-proxy-home")
+}
+
+fn resolve_workspace_rel(base_dir: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let joined = base_dir.join(path);
+    if joined.exists() {
+        joined
+    } else if path.exists() {
+        path.to_path_buf()
+    } else {
+        joined
+    }
+}
+
 /// Run deterministic security & readiness diagnostics against a `veil-proxy` workspace (`Q-03`).
 pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorReport> {
     let mut checks = Vec::new();
@@ -621,9 +657,21 @@ pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorRe
     }
 
     // 4. Policy manifest (`policy-pin-manifest.json` vs `AGENTS.md`)
-    let manifest_path = dir.join("policy-pin-manifest.json");
-    let pub_key_path = dir.join("keys/owner.ed25519.pub.hex");
-    let agents_md_path = dir.join("AGENTS.md");
+    let manifest_path = loaded_cfg
+        .as_ref()
+        .and_then(|c| c.os_defense.policy_pin_manifest_path.as_deref())
+        .map(|p| resolve_workspace_rel(dir, p))
+        .unwrap_or_else(|| dir.join("policy-pin-manifest.json"));
+    let pub_key_path = loaded_cfg
+        .as_ref()
+        .and_then(|c| c.os_defense.owner_public_key_path.as_deref())
+        .map(|p| resolve_workspace_rel(dir, p))
+        .unwrap_or_else(|| dir.join("keys/owner.ed25519.pub.hex"));
+    let agents_md_path = loaded_cfg
+        .as_ref()
+        .and_then(|c| c.os_defense.agents_md_path.as_deref())
+        .map(|p| resolve_workspace_rel(dir, p))
+        .unwrap_or_else(|| dir.join("AGENTS.md"));
     if manifest_path.exists() && pub_key_path.exists() && agents_md_path.exists() {
         let verify_res = (|| -> Result<()> {
             let pub_hex = fs::read_to_string(&pub_key_path)?;
@@ -665,7 +713,7 @@ pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorRe
     // 5. State directory writable & WAL integrity
     let state_dir = loaded_cfg
         .as_ref()
-        .map(|c| c.persistence.state_dir.clone())
+        .map(|c| resolve_workspace_rel(dir, &c.persistence.state_dir))
         .unwrap_or_else(|| dir.join("state"));
     match PersistentStateStore::open(&state_dir, BudgetPolicy::default()) {
         Ok(store) => checks.push(DoctorCheck {
@@ -714,7 +762,8 @@ pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorRe
     // 7. Signed OS Defense Policy (`veil-os-policy-v1`) integrity, expiry, and port/workload binding
     let configured_policy_path = loaded_cfg
         .as_ref()
-        .and_then(|c| c.os_defense.policy_path.clone());
+        .and_then(|c| c.os_defense.policy_path.as_deref())
+        .map(|p| resolve_workspace_rel(dir, p));
     let require_signed_policy = loaded_cfg
         .as_ref()
         .map(|c| c.os_defense.require_signed_policy)
@@ -772,15 +821,24 @@ pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorRe
             }),
         }
     } else if configured_policy_path.is_some() && require_signed_policy {
+        let detail = if os_policy_path.exists() && !pub_key_path.exists() {
+            format!(
+                "owner public key missing at {} while verifying required signed OS defense policy {}",
+                pub_key_path.display(),
+                os_policy_path.display()
+            )
+        } else {
+            format!(
+                "required signed OS defense policy missing at {}",
+                os_policy_path.display()
+            )
+        };
         checks.push(DoctorCheck {
             id: "os_policy_integrity".to_string(),
             status: CheckStatus::Fail,
-            detail: format!(
-                "required signed OS defense policy missing at {}",
-                os_policy_path.display()
-            ),
+            detail,
             remediation: Some(
-                "Run `veil-proxy init --force` or restore policy/os-defense-policy.v1.json.".into(),
+                "Run `veil-proxy init --force` or pass `--dir <workspace>` / restore policy/os-defense-policy.v1.json and keys/owner.ed25519.pub.hex.".into(),
             ),
         });
     } else {
@@ -1433,5 +1491,59 @@ mod lv12_m1_tests {
         let dir = tempfile::tempdir().unwrap();
         let rep = run_lv12_m1_ops_suite(dir.path()).unwrap();
         assert!(rep.all_passed, "{rep:#?}");
+    }
+
+    #[test]
+    fn doctor_with_config_only_derives_workspace_dir_and_passes_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let init_dir = tmp.path().join("custom-ws");
+        let init_rep = run_init(&InitOptions {
+            dir: init_dir.clone(),
+            listen_addr: "127.0.0.1:18080".parse().unwrap(),
+            upstream_url: "https://api.openai.com".to_string(),
+            workload_id: "quickstart-agent".to_string(),
+            force: false,
+        })
+        .unwrap();
+
+        let cfg_path = PathBuf::from(&init_rep.config_path);
+        let derived_dir = resolve_doctor_workspace_dir(None, Some(&cfg_path));
+        assert_eq!(derived_dir, init_dir);
+
+        let doc = run_doctor(&derived_dir, Some(&cfg_path)).unwrap();
+        assert!(doc.healthy, "expected healthy doctor report: {doc:#?}");
+        assert_eq!(doc.fail_count, 0, "expected zero failures: {doc:#?}");
+        assert_eq!(doc.workspace_dir, init_dir.display().to_string());
+        for required_pass in [
+            "config_valid",
+            "no_plaintext_secrets_in_config",
+            "policy_manifest_integrity",
+            "state_wal_ready",
+            "os_policy_integrity",
+        ] {
+            assert!(
+                doc.checks
+                    .iter()
+                    .any(|c| c.id == required_pass && c.status == CheckStatus::Pass),
+                "expected `{required_pass}` to pass: {doc:#?}"
+            );
+        }
+        #[cfg(unix)]
+        assert!(doc
+            .checks
+            .iter()
+            .any(|c| c.id == "key_permissions" && c.status == CheckStatus::Pass));
+
+        // Explicit --dir override still takes precedence over --config parent.
+        let explicit = PathBuf::from("/custom/override");
+        assert_eq!(
+            resolve_doctor_workspace_dir(Some(&explicit), Some(&cfg_path)),
+            explicit
+        );
+        // Omitting both falls back to default workspace directory.
+        assert_eq!(
+            resolve_doctor_workspace_dir(None, None),
+            PathBuf::from("./veil-proxy-home")
+        );
     }
 }

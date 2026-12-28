@@ -341,12 +341,36 @@ pub struct RunningGateway {
     pub state: Arc<GatewayState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<()>,
+    handoff_stop_tx: Option<oneshot::Sender<()>>,
+    handoff_handle: Option<tokio::task::JoinHandle<()>>,
+    handoff_done_rx: watch::Receiver<bool>,
 }
 
 impl RunningGateway {
+    /// Wait until a successor `veil-proxy` generation completes an `SCM_RIGHTS` listener
+    /// handoff from this gateway.
+    pub async fn wait_for_handoff(&self) {
+        let mut rx = self.handoff_done_rx.clone();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    pub fn handed_off(&self) -> bool {
+        *self.handoff_done_rx.borrow()
+    }
+
     pub async fn shutdown(mut self) {
+        if let Some(tx) = self.handoff_stop_tx.take() {
+            let _ = tx.send(());
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+        }
+        if let Some(hh) = self.handoff_handle.take() {
+            let _ = hh.await;
         }
         let _ = self.handle.await;
     }
@@ -362,26 +386,60 @@ pub async fn spawn_gateway_with_options(
     state: Arc<GatewayState>,
     opts: ListenerOptions,
 ) -> Result<RunningGateway> {
+    spawn_gateway_with_handoff(state, opts, None, None).await
+}
+
+/// Spawn the resident loopback-only HTTP/1.1 gateway with optional pre-adopted listening socket
+/// (`SCM_RIGHTS` handoff or `systemd` `LISTEN_FDS`) and optional owner-only Unix handoff socket
+/// for future zero-RST reloads.
+pub async fn spawn_gateway_with_handoff(
+    state: Arc<GatewayState>,
+    opts: ListenerOptions,
+    adopted_listener: Option<std::net::TcpListener>,
+    handoff_socket: Option<std::path::PathBuf>,
+) -> Result<RunningGateway> {
     if !state.config.listen_addr.ip().is_loopback() {
         return Err(anyhow!(
             "refusing non-loopback bind address {}",
             state.config.listen_addr
         ));
     }
-    let listener = bind_gateway_listener(state.config.listen_addr, opts.reuse_port)?;
+    let listener = if let Some(std_listener) = adopted_listener {
+        crate::handoff::validate_adopted_listener(&std_listener, state.config.listen_addr)?;
+        std_listener.set_nonblocking(true)?;
+        TcpListener::from_std(std_listener)?
+    } else {
+        bind_gateway_listener(state.config.listen_addr, opts.reuse_port)?
+    };
     let addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let (conn_drain_tx, conn_drain_rx) = watch::channel(false);
+    let (handoff_req_tx, mut handoff_req_rx) =
+        mpsc::channel::<oneshot::Sender<Result<std::net::TcpListener>>>(1);
+    let (handoff_done_tx, handoff_done_rx) = watch::channel(false);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let drain_notify = Arc::new(Notify::new());
 
     let state_clone = state.clone();
     let drain_timeout = opts.graceful_shutdown_timeout;
     let handle = tokio::spawn(async move {
+        let mut handoff_reply: Option<oneshot::Sender<Result<std::net::TcpListener>>> = None;
+        let mut handoff_closed = false;
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
                     break;
+                }
+                res = handoff_req_rx.recv(), if !handoff_closed => {
+                    match res {
+                        Some(reply_tx) => {
+                            handoff_reply = Some(reply_tx);
+                            break;
+                        }
+                        None => {
+                            handoff_closed = true;
+                        }
+                    }
                 }
                 accept_res = listener.accept() => {
                     let Ok((stream, _peer)) = accept_res else {
@@ -393,12 +451,42 @@ pub async fn spawn_gateway_with_options(
                     let guard = ActiveConnGuard::new(active_conns.clone(), drain_notify.clone());
                     tokio::spawn(async move {
                         let _guard = guard;
-                        let svc = service_fn(move |req| handle_request(st.clone(), req));
+                        let first_req_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let first_req_notify = Arc::new(Notify::new());
+                        let entered_cl = first_req_entered.clone();
+                        let notify_cl = first_req_notify.clone();
+                        let svc = service_fn(move |req| {
+                            if !entered_cl.swap(true, Ordering::AcqRel) {
+                                notify_cl.notify_waiters();
+                            }
+                            handle_request(st.clone(), req)
+                        });
                         let conn = server_http1::Builder::new().serve_connection(io, svc);
                         tokio::pin!(conn);
                         tokio::select! {
                             _ = conn.as_mut() => {}
                             _ = drain_rx.changed() => {
+                                // If this TCP socket was accepted moments before shutdown/handoff
+                                // and the client has not finished sending its first HTTP request yet,
+                                // wait briefly (up to 250ms) for the first request to enter the handler
+                                // BEFORE calling `graceful_shutdown()`, so hyper never drops a freshly
+                                // accepted connection with an empty EOF response.
+                                if !first_req_entered.load(Ordering::Acquire) {
+                                    let wait_first = async {
+                                        let notified = first_req_notify.notified();
+                                        if !first_req_entered.load(Ordering::Acquire) {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(250),
+                                                notified,
+                                            )
+                                            .await;
+                                        }
+                                    };
+                                    tokio::select! {
+                                        _ = conn.as_mut() => return,
+                                        _ = wait_first => {}
+                                    }
+                                }
                                 conn.as_mut().graceful_shutdown();
                                 let _ = conn.await;
                             }
@@ -407,11 +495,37 @@ pub async fn spawn_gateway_with_options(
                 }
             }
         }
-        // Stop accepting immediately so a co-resident SO_REUSEPORT instance takes 100% of new traffic.
+
+        if let Some(reply_tx) = handoff_reply {
+            // Zero-RST SCM_RIGHTS handoff: keep the kernel listening socket open while draining
+            // in-flight HTTP requests so queued TCP connections never receive RST.
+            let _ = conn_drain_tx.send(true);
+            let deadline = tokio::time::Instant::now() + drain_timeout;
+            while active_conns.load(Ordering::Acquire) > 0 {
+                let notified = drain_notify.notified();
+                if active_conns.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
+            }
+            // Flush & sync WAL BEFORE transferring the listening FD so the replacement process
+            // observes 100% of stealth windows, taint digests, and exfiltration budgets.
+            if let Ok(mut store) = state_clone.store.lock() {
+                let _ = store.flush_and_sync();
+            }
+            let std_res = listener
+                .into_std()
+                .map_err(|e| anyhow!("listener.into_std failed during handoff: {e}"));
+            let _ = reply_tx.send(std_res);
+            return;
+        }
+
+        // Standard shutdown: stop accepting immediately, then drain in-flight requests.
         drop(listener);
         let _ = conn_drain_tx.send(true);
 
-        // Drain all in-flight HTTP requests cleanly up to `drain_timeout`.
         let deadline = tokio::time::Instant::now() + drain_timeout;
         while active_conns.load(Ordering::Acquire) > 0 {
             let notified = drain_notify.notified();
@@ -422,13 +536,64 @@ pub async fn spawn_gateway_with_options(
                 break;
             }
         }
+        if let Ok(mut store) = state_clone.store.lock() {
+            let _ = store.flush_and_sync();
+        }
     });
+
+    #[cfg(unix)]
+    let (handoff_stop_tx, handoff_handle) = if let Some(sock_path) = handoff_socket {
+        let binding = crate::handoff::HandoffSocketBinding::bind_atomic(&sock_path)?;
+        let (unix_listener, _socket_guard) = binding.into_tokio()?;
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let done_tx = handoff_done_tx;
+        let hh = tokio::spawn(async move {
+            let _guard = _socket_guard;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    acc = unix_listener.accept() => {
+                        let Ok((stream, _)) = acc else { break; };
+                        let req_tx_cl = handoff_req_tx.clone();
+                        let res = crate::handoff::serve_one_handoff_connection(stream, move || async move {
+                            let (reply_tx, reply_rx) = oneshot::channel();
+                            req_tx_cl
+                                .send(reply_tx)
+                                .await
+                                .map_err(|_| anyhow!("gateway accept loop already stopped"))?;
+                            reply_rx
+                                .await
+                                .map_err(|_| anyhow!("gateway dropped handoff reply channel"))?
+                        })
+                        .await;
+                        if matches!(res, Ok(true)) {
+                            let _ = done_tx.send(true);
+                            break;
+                        }
+                        // Bad magic or unauthorized peer UID: reject connection and keep serving.
+                    }
+                }
+            }
+        });
+        (Some(stop_tx), Some(hh))
+    } else {
+        (None, None)
+    };
+
+    #[cfg(not(unix))]
+    let (handoff_stop_tx, handoff_handle) = {
+        let _ = (handoff_socket, handoff_req_tx, handoff_done_tx);
+        (None, None)
+    };
 
     Ok(RunningGateway {
         addr,
         state,
         shutdown_tx: Some(shutdown_tx),
         handle,
+        handoff_stop_tx,
+        handoff_handle,
+        handoff_done_rx,
     })
 }
 

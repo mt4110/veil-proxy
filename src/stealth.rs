@@ -189,7 +189,7 @@ fn looks_like_natural_alpha_word(seg: &str) -> bool {
     if b.is_empty() || b.len() > 20 || !b.iter().all(u8::is_ascii_alphabetic) {
         return false;
     }
-    if b.len() <= 4 {
+    if b.len() <= 3 {
         return true;
     }
     let mut vowels = 0usize;
@@ -210,6 +210,11 @@ fn looks_like_natural_alpha_word(seg: &str) -> bool {
         if matches!(lc, b'j' | b'k' | b'q' | b'v' | b'w' | b'x' | b'z') {
             rare += 1;
         }
+    }
+    if b.len() == 4 {
+        // Allow common 4-letter technical acronyms (e.g. `sbom`, `http`, `grpc`, `html`),
+        // while rejecting random high-rarity 4-char consonant chunks like `xqjv` or `kmwp`.
+        return !(vowels == 0 && rare >= 2);
     }
     if vowels == 0 || (b.len() >= 9 && vowels * 5 < b.len()) {
         return false;
@@ -270,28 +275,58 @@ fn is_lower_word_with_short_digits(seg: &str) -> bool {
     if b.is_empty() || b.len() > 18 {
         return false;
     }
-    // Pattern 1: `[a-z]{1,12}[0-9]{1,6}` (e.g. `v1`, `ep01`, `op02`, `sha256`, `gpt4`, `tls13`)
+    // Pattern 1: `[a-z]{1,12}[0-9]{1,6}` (e.g. `v1`, `ep01`, `op02`, `sha256`, `gpt4`, `tls13`, `p50`, `p99`)
+    // Disallow arbitrary trailing consonants like `cm9v` (Base64 chunk) after digits.
     if let Some(first_digit) = b.iter().position(u8::is_ascii_digit) {
         if (1..=12).contains(&first_digit) {
-            let prefix_ok = b[..first_digit].iter().all(u8::is_ascii_lowercase);
+            let prefix = &seg[..first_digit];
+            let prefix_ok = prefix.as_bytes().iter().all(u8::is_ascii_lowercase)
+                && (first_digit <= 2 || looks_like_natural_alpha_word(prefix));
             let rest = &b[first_digit..];
             let suffix_digits_len = rest.iter().take_while(|c| c.is_ascii_digit()).count();
-            let tail = &rest[suffix_digits_len..];
-            if prefix_ok
-                && (1..=6).contains(&suffix_digits_len)
-                && tail.len() <= 4
-                && tail.iter().all(u8::is_ascii_lowercase)
-            {
+            let tail = &seg[first_digit + suffix_digits_len..];
+            let tail_ok = tail.is_empty()
+                || matches!(
+                    tail,
+                    "o" | "ms"
+                        | "s"
+                        | "k"
+                        | "m"
+                        | "g"
+                        | "b"
+                        | "bit"
+                        | "bits"
+                        | "st"
+                        | "nd"
+                        | "rd"
+                        | "th"
+                );
+            if prefix_ok && (1..=6).contains(&suffix_digits_len) && tail_ok {
                 return true;
             }
         }
         // Pattern 2: `[0-9]{1,4}[a-z]{1,8}` (e.g. `4o`, `3d`, `64bit`)
         if first_digit == 0 {
             let digits_len = b.iter().take_while(|c| c.is_ascii_digit()).count();
-            let tail = &b[digits_len..];
+            let tail = &seg[digits_len..];
             if (1..=4).contains(&digits_len)
-                && (1..=8).contains(&tail.len())
-                && tail.iter().all(u8::is_ascii_lowercase)
+                && matches!(
+                    tail,
+                    "o" | "d"
+                        | "k"
+                        | "m"
+                        | "g"
+                        | "b"
+                        | "bit"
+                        | "bits"
+                        | "ms"
+                        | "s"
+                        | "st"
+                        | "nd"
+                        | "rd"
+                        | "th"
+                        | "x"
+                )
             {
                 return true;
             }
@@ -310,38 +345,162 @@ fn is_upper_code_with_opt_digits(seg: &str) -> bool {
     (1..=6).contains(&letters) && rest.len() <= 6 && rest.iter().all(u8::is_ascii_digit)
 }
 
-fn is_camel_case_identifier(s: &str) -> bool {
+fn is_known_short_api_hump(lc: &str) -> bool {
+    matches!(
+        lc,
+        "id" | "ms"
+            | "ns"
+            | "us"
+            | "ts"
+            | "by"
+            | "to"
+            | "in"
+            | "on"
+            | "at"
+            | "of"
+            | "or"
+            | "as"
+            | "is"
+            | "ip"
+            | "os"
+            | "db"
+            | "ui"
+            | "io"
+            | "tx"
+            | "rx"
+            | "kb"
+            | "mb"
+            | "gb"
+            | "tb"
+            | "ci"
+            | "cd"
+            | "pr"
+            | "ca"
+            | "ok"
+            | "fs"
+            | "vm"
+            | "go"
+            | "up"
+            | "no"
+            | "do"
+            | "if"
+            | "pct"
+            | "sec"
+            | "src"
+            | "dst"
+            | "msg"
+            | "err"
+            | "req"
+            | "res"
+            | "cfg"
+            | "env"
+            | "ctx"
+            | "dir"
+            | "key"
+            | "val"
+            | "url"
+            | "uri"
+            | "api"
+            | "svc"
+            | "jwt"
+            | "mcp"
+            | "tls"
+            | "ssl"
+            | "dns"
+            | "tcp"
+            | "udp"
+            | "rpc"
+            | "sql"
+            | "tsx"
+            | "jsx"
+            | "xml"
+            | "yml"
+            | "log"
+            | "tag"
+            | "run"
+            | "job"
+            | "pod"
+            | "mem"
+            | "cpu"
+            | "net"
+            | "hex"
+            | "b64"
+            | "max"
+            | "min"
+            | "avg"
+            | "sum"
+            | "cnt"
+            | "len"
+            | "num"
+            | "idx"
+            | "ver"
+            | "rev"
+            | "sha"
+    )
+}
+
+fn is_camel_or_pascal_identifier(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.len() < 4 || b.len() > 40 || !b.iter().all(u8::is_ascii_alphabetic) {
+    if b.len() < 5 || b.len() > 40 || !b.iter().all(u8::is_ascii_alphanumeric) {
         return false;
     }
-    if !b[0].is_ascii_lowercase() {
+    if !b[0].is_ascii_alphabetic() {
         return false;
     }
-    let first_upper = match b.iter().position(u8::is_ascii_uppercase) {
-        Some(pos) if pos >= 2 => pos,
-        _ => return false,
-    };
-    let mut idx = first_upper;
-    let mut humps = 0usize;
-    while idx < b.len() {
-        if !b[idx].is_ascii_uppercase() {
-            return false;
-        }
-        humps += 1;
-        if humps > 5 {
-            return false;
-        }
-        idx += 1;
-        let lower_start = idx;
-        while idx < b.len() && b[idx].is_ascii_lowercase() {
-            idx += 1;
-        }
-        if idx - lower_start < 1 {
-            return false;
+    // Split into humps on uppercase boundaries (camelCase or PascalCase) and verify every hump
+    // looks like a natural word or a known short API/metric token (`p50Ms`, `sha256Hex`, `UserProfile`).
+    let mut humps: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    for i in 1..b.len() {
+        if b[i].is_ascii_uppercase() {
+            humps.push(&s[start..i]);
+            start = i;
         }
     }
-    humps >= 1
+    humps.push(&s[start..]);
+    if !(2..=6).contains(&humps.len()) {
+        return false;
+    }
+    let mut digit_humps = 0usize;
+    let mut has_substantial_word = false;
+    for h in &humps {
+        let hb = h.as_bytes();
+        if hb.len() < 2 {
+            return false;
+        }
+        let lc = h.to_ascii_lowercase();
+        if hb.iter().any(u8::is_ascii_digit) {
+            digit_humps += 1;
+            if digit_humps > 1 || !is_lower_word_with_short_digits(&lc) {
+                return false;
+            }
+        } else {
+            if !hb[1..].iter().all(u8::is_ascii_lowercase) {
+                return false;
+            }
+            if hb.len() <= 3 {
+                if !is_known_short_api_hump(&lc) && !lc.bytes().any(is_ascii_vowel) {
+                    return false;
+                }
+                // Even 2-char vowel humps like `Um`/`Za` require a known API hump when total length <= 8
+                if hb.len() == 2 && !is_known_short_api_hump(&lc) {
+                    return false;
+                }
+            } else if !looks_like_natural_alpha_word(h) {
+                return false;
+            } else {
+                has_substantial_word = true;
+            }
+        }
+    }
+    // Require either a >=4-char natural word hump, or a known short metric/API pattern like `p50Ms`/`p99Ms`/`getId`.
+    has_substantial_word
+        || humps.iter().all(|h| {
+            let lc = h.to_ascii_lowercase();
+            is_known_short_api_hump(&lc)
+                || (h.as_bytes().iter().any(u8::is_ascii_digit)
+                    && is_lower_word_with_short_digits(&lc))
+        })
 }
 
 fn is_rfc6838_mime_type(s: &str) -> bool {
@@ -361,12 +520,14 @@ fn is_rfc6838_mime_type(s: &str) -> bool {
         })
 }
 
-/// Maximum RFC 4122 UUIDs exempted from Shannon entropy accounting per request.
+/// Maximum distinct RFC 4122 UUIDs exempted from Shannon entropy accounting per request.
 /// Prevents covert-channel exfiltration by packing arbitrary 128-bit payloads as UUID lists.
 pub const MAX_EXEMPT_UUIDS_PER_REQUEST: usize = 4;
 
-/// Maximum structured benign tokens exempted from Shannon entropy accounting per request.
-pub const MAX_EXEMPT_TOKENS_PER_REQUEST: usize = 32;
+/// Maximum distinct structured benign tokens exempted from Shannon entropy accounting per request.
+/// Counting distinct tokens allows large/deeply-nested business JSON with repeated enums/statuses
+/// while still capping high-cardinality dictionary/token stuffing channels.
+pub const MAX_EXEMPT_TOKENS_PER_REQUEST: usize = 64;
 
 /// Returns `true` when `s` is clearly a benign structured business/API token
 /// (plain English/ASCII word, `snake_case`, `kebab-case`, `camelCase`, `UPPER_SNAKE_CASE`,
@@ -416,8 +577,8 @@ pub fn is_benign_structured_token(s: &str) -> bool {
     {
         return true;
     }
-    // Strict camelCase identifier without digits/symbols (e.g. "requestId", "createdAt")
-    if is_camel_case_identifier(s) {
+    // Strict camelCase / PascalCase identifier without digits/symbols (e.g. "requestId", "UserProfile")
+    if is_camel_or_pascal_identifier(s) {
         return true;
     }
     // UPPER_SNAKE_CASE enum constant (contains `_`; never valid Base32/Hex)
@@ -442,14 +603,19 @@ pub fn is_benign_structured_token(s: &str) -> bool {
     if has_delim {
         let trimmed = s.trim_start_matches('/');
         let segs: Vec<&str> = trimmed.split(['_', '-', '.', '/']).collect();
-        if (2..=8).contains(&segs.len())
-            && segs.iter().all(|seg| !seg.is_empty() && seg.len() <= 20)
+        if (2..=10).contains(&segs.len())
+            && segs.iter().all(|seg| !seg.is_empty() && seg.len() <= 24)
         {
             let allow_upper_code = s.contains('-') || s.contains('/') || s.contains('.');
             let all_benign_segs = segs.iter().all(|seg| {
                 (seg.bytes().all(|c| c.is_ascii_lowercase()) && looks_like_natural_alpha_word(seg))
                     || (seg.len() <= 6 && seg.bytes().all(|c| c.is_ascii_digit()))
                     || is_lower_word_with_short_digits(seg)
+                    || is_camel_or_pascal_identifier(seg)
+                    || (seg.len() <= 20
+                        && seg.as_bytes()[0].is_ascii_uppercase()
+                        && seg.as_bytes()[1..].iter().all(u8::is_ascii_lowercase)
+                        && looks_like_natural_alpha_word(seg))
                     || (allow_upper_code && is_upper_code_with_opt_digits(seg))
             });
             if all_benign_segs {
@@ -458,6 +624,138 @@ pub fn is_benign_structured_token(s: &str) -> bool {
         }
     }
     false
+}
+
+fn is_english_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "of"
+            | "for"
+            | "with"
+            | "by"
+            | "from"
+            | "as"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "have"
+            | "has"
+            | "had"
+            | "do"
+            | "does"
+            | "did"
+            | "will"
+            | "would"
+            | "can"
+            | "could"
+            | "should"
+            | "not"
+            | "no"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "we"
+            | "you"
+            | "they"
+            | "all"
+            | "any"
+            | "more"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "how"
+            | "into"
+            | "after"
+            | "before"
+            | "between"
+            | "under"
+            | "over"
+            | "must"
+            | "may"
+            | "than"
+            | "then"
+            | "so"
+            | "up"
+            | "out"
+            | "only"
+            | "also"
+    )
+}
+
+/// Estimate covert-channel bits carried by dictionary / mnemonic / word-list steganography
+/// (e.g. BIP-39 / Diceware style sequences of >= 12 distinct lowercase ASCII words with no
+/// sentence punctuation and minimal grammatical stopwords). Normal English/Japanese prose,
+/// Markdown, and source code contain punctuation, mixed case, digits, or stopwords and return 0.
+fn dictionary_stego_entropy_bits(strings: &[String]) -> (f64, usize) {
+    let mut bits = 0.0f64;
+    let mut bytes = 0usize;
+
+    // 1. Single string carrying a space/comma-separated mnemonic / word-list sequence
+    for s in strings {
+        let trimmed = s.trim();
+        if trimmed.len() < 48 || trimmed.contains('\n') {
+            continue;
+        }
+        // Real prose/code/markdown has sentence punctuation or symbols; mnemonic lists do not.
+        if trimmed
+            .bytes()
+            .any(|b| !b.is_ascii_lowercase() && !matches!(b, b' ' | b',' | b'-'))
+        {
+            continue;
+        }
+        let words: Vec<&str> = trimmed
+            .split([' ', ',', '-'])
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.len() >= 12 && words.iter().all(|w| (3..=14).contains(&w.len())) {
+            let unique: BTreeSet<&str> = words.iter().copied().collect();
+            let stop_count = words.iter().filter(|w| is_english_stopword(w)).count();
+            // High uniqueness (>= 85%) and virtually zero English grammar stopwords (<= 10%)
+            if unique.len() * 100 >= words.len() * 85 && stop_count * 10 <= words.len() {
+                // ~10 bits per dictionary word (conservative lower bound of BIP-39 11 bits/word)
+                bits += (unique.len() as f64) * 10.0;
+                bytes += trimmed.len();
+            }
+        }
+    }
+
+    // 2. JSON array/object packing >= 12 distinct standalone pure-lowercase dictionary words
+    let standalone_words: Vec<&str> = strings
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| {
+            (4..=14).contains(&s.len())
+                && s.bytes().all(|b| b.is_ascii_lowercase())
+                && !is_common_json_key(s)
+                && !is_english_stopword(s)
+        })
+        .collect();
+    if standalone_words.len() >= 12 {
+        let unique: BTreeSet<&str> = standalone_words.iter().copied().collect();
+        if unique.len() >= 12 && unique.len() * 100 >= standalone_words.len() * 85 {
+            bits += (unique.len() as f64) * 10.0;
+            bytes += unique.iter().map(|w| w.len()).sum::<usize>();
+        }
+    }
+
+    (bits, bytes)
 }
 
 fn is_common_json_key(s: &str) -> bool {
@@ -510,23 +808,26 @@ pub fn analyze_stealth(
     // evade accounting under a fixed >2.0 threshold.
     let mut total_bits = 0.0;
     let mut high_entropy_bytes = 0usize;
-    let mut exempt_uuids = 0usize;
-    let mut exempt_tokens = 0usize;
+    let mut seen_exempt_uuids: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_exempt_tokens: BTreeSet<&str> = BTreeSet::new();
     for f in &fragments {
         if !is_covert_chunk_shape(f) {
             continue;
         }
         if is_benign_structured_token(f) {
             if is_rfc4122_uuid(f) {
-                if exempt_uuids < MAX_EXEMPT_UUIDS_PER_REQUEST
-                    && exempt_tokens < MAX_EXEMPT_TOKENS_PER_REQUEST
+                if seen_exempt_uuids.contains(f.as_str())
+                    || (seen_exempt_uuids.len() < MAX_EXEMPT_UUIDS_PER_REQUEST
+                        && seen_exempt_tokens.len() < MAX_EXEMPT_TOKENS_PER_REQUEST)
                 {
-                    exempt_uuids += 1;
-                    exempt_tokens += 1;
+                    seen_exempt_uuids.insert(f.as_str());
+                    seen_exempt_tokens.insert(f.as_str());
                     continue;
                 }
-            } else if exempt_tokens < MAX_EXEMPT_TOKENS_PER_REQUEST {
-                exempt_tokens += 1;
+            } else if seen_exempt_tokens.contains(f.as_str())
+                || seen_exempt_tokens.len() < MAX_EXEMPT_TOKENS_PER_REQUEST
+            {
+                seen_exempt_tokens.insert(f.as_str());
                 continue;
             }
         }
@@ -538,6 +839,11 @@ pub fn analyze_stealth(
             high_entropy_bytes += f.len();
         }
     }
+
+    // Account for dictionary / mnemonic / word-list steganography channels.
+    let (stego_bits, stego_bytes) = dictionary_stego_entropy_bits(current_strings);
+    total_bits += stego_bits;
+    high_entropy_bytes += stego_bytes;
 
     // Phase 1: Recursive de-obfuscation on current strings individually
     for s in current_strings {

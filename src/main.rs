@@ -18,15 +18,17 @@ use veil_proxy::exec_guard::{
     run_f03_exec_guard_suite, run_q06_exec_manifest_suite, run_seccomp_probe_child,
 };
 use veil_proxy::gateway::{
-    spawn_gateway_with_options, GatewayConfig, GatewayState, IndependentHttpSink, ListenerOptions,
+    spawn_gateway_with_handoff, GatewayConfig, GatewayState, IndependentHttpSink, ListenerOptions,
     UpstreamTlsConfig,
 };
+use veil_proxy::handoff::{request_listener_handoff, take_systemd_listen_fd};
 use veil_proxy::keeper::render_whitelist_profile;
 use veil_proxy::lv12_soak::{run_lv12_soak_suite, Lv12SoakOptions};
 use veil_proxy::lv13_deception::{run_lv13_deception_suite, Lv13DeceptionOptions};
 use veil_proxy::mcp::{McpGate, McpGateConfig};
 use veil_proxy::onboarding::{
-    run_doctor, run_init, run_lv12_m1_ops_suite, run_lv9_m2_suite, InitOptions,
+    resolve_doctor_workspace_dir, run_doctor, run_init, run_lv12_m1_ops_suite, run_lv9_m2_suite,
+    InitOptions,
 };
 use veil_proxy::os_policy::run_lv10_m3_l05_suite;
 use veil_proxy::persistence::{BudgetPolicy, PersistentStateStore};
@@ -107,6 +109,11 @@ struct ServeArgs {
     /// Optional path to atomically write JSON readiness metadata once the listener is bound
     #[arg(long)]
     ready_file: Option<PathBuf>,
+    /// Optional owner-only Unix domain socket path for zero-RST SCM_RIGHTS listener FD handoff
+    /// (on startup, requests the live TCP listener FD from any existing instance after it drains
+    /// in-flight requests and syncs its WAL, then binds this socket for future reloads)
+    #[arg(long)]
+    handoff_socket: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -177,8 +184,9 @@ enum Commands {
     },
     /// Run deterministic security & readiness diagnostics against a veil-proxy workspace
     Doctor {
-        #[arg(long, default_value = "./veil-proxy-home")]
-        dir: PathBuf,
+        /// Workspace directory (when omitted and --config is given, derived from the config file's parent directory; otherwise defaults to ./veil-proxy-home)
+        #[arg(long)]
+        dir: Option<PathBuf>,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
@@ -355,12 +363,71 @@ async fn main() -> Result<()> {
                 reuse_port,
                 graceful_shutdown_secs,
                 ready_file,
+                handoff_socket,
             } = *serve_args;
-            let (state, live_runtime, listener_opts) = if let Some(cfg_path) = config {
-                let file_cfg = ProxyConfigFile::load_from_path(&cfg_path)?;
+
+            // Resolve listen address & handoff socket BEFORE opening PersistentStateStore so an
+            // incoming SCM_RIGHTS handoff forces the predecessor to drain in-flight requests and
+            // flush+sync its WAL first (eliminating WAL races and preserving cross-reload stealth windows).
+            let loaded_file_cfg = if let Some(cfg_path) = config.as_deref() {
+                let file_cfg = ProxyConfigFile::load_from_path(cfg_path)?;
                 let base_dir = cfg_path
                     .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."));
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .to_path_buf();
+                Some((file_cfg, base_dir))
+            } else {
+                None
+            };
+            let effective_listen = loaded_file_cfg
+                .as_ref()
+                .map(|(c, _)| c.server.listen_addr)
+                .unwrap_or(listen);
+            let effective_handoff_socket = handoff_socket.or_else(|| {
+                loaded_file_cfg.as_ref().and_then(|(c, base)| {
+                    c.server.handoff_socket_path.as_ref().map(|p| {
+                        if p.is_absolute() {
+                            p.clone()
+                        } else {
+                            base.join(p)
+                        }
+                    })
+                })
+            });
+            let handoff_wait = Duration::from_secs(
+                graceful_shutdown_secs
+                    .or_else(|| {
+                        loaded_file_cfg
+                            .as_ref()
+                            .map(|(c, _)| c.server.graceful_shutdown_secs)
+                    })
+                    .unwrap_or(5)
+                    .saturating_add(5),
+            );
+
+            let (adopted_listener, adoption_source) =
+                if let Some(sd_listener) = take_systemd_listen_fd(effective_listen)? {
+                    (Some(sd_listener), "systemd_listen_fds")
+                } else if let Some(ref sock_path) = effective_handoff_socket {
+                    let sp = sock_path.clone();
+                    let adopted = tokio::task::spawn_blocking(move || {
+                        request_listener_handoff(&sp, effective_listen, handoff_wait)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("handoff request task failed: {e}"))??;
+                    if adopted.is_some() {
+                        (adopted, "scm_rights")
+                    } else {
+                        (None, "cold_bind")
+                    }
+                } else {
+                    (None, "cold_bind")
+                };
+
+            let (state, live_runtime, listener_opts) = if let Some((file_cfg, base_dir)) =
+                loaded_file_cfg
+            {
                 let opts = ListenerOptions {
                     reuse_port: reuse_port || file_cfg.server.reuse_port,
                     graceful_shutdown_timeout: Duration::from_secs(
@@ -370,7 +437,7 @@ async fn main() -> Result<()> {
                     ),
                 };
                 let (gw_state, rt) =
-                    veil_proxy::serve_runtime::build_live_serve_gateway(&file_cfg, base_dir)?;
+                    veil_proxy::serve_runtime::build_live_serve_gateway(&file_cfg, &base_dir)?;
                 (gw_state, Some(rt), opts)
             } else {
                 if !listen.ip().is_loopback() {
@@ -468,7 +535,13 @@ async fn main() -> Result<()> {
                 };
                 (gw_state, None, opts)
             };
-            let gw = spawn_gateway_with_options(state, listener_opts).await?;
+            let gw = spawn_gateway_with_handoff(
+                state,
+                listener_opts,
+                adopted_listener,
+                effective_handoff_socket.clone(),
+            )
+            .await?;
             if let Some(rf) = ready_file {
                 if let Some(parent) = rf.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -481,6 +554,8 @@ async fn main() -> Result<()> {
                     "pid": pid,
                     "listen": gw.addr.to_string(),
                     "reuse_port": listener_opts.reuse_port,
+                    "adoption_source": adoption_source,
+                    "handoff_socket": effective_handoff_socket.as_ref().map(|p| p.display().to_string()),
                 })
                 .to_string();
                 let tmp = rf.with_extension(format!("pid{pid}.ready.tmp"));
@@ -488,10 +563,17 @@ async fn main() -> Result<()> {
                 fs::rename(&tmp, &rf)?;
             }
             eprintln!(
-                "veil-proxy listening on http://{} (reuse_port={})",
-                gw.addr, listener_opts.reuse_port
+                "veil-proxy listening on http://{} (reuse_port={}, adoption={})",
+                gw.addr, listener_opts.reuse_port, adoption_source
             );
-            wait_for_shutdown_signal().await?;
+            tokio::select! {
+                res = wait_for_shutdown_signal() => {
+                    res?;
+                }
+                _ = gw.wait_for_handoff() => {
+                    eprintln!("veil-proxy completed zero-RST SCM_RIGHTS handoff to replacement instance");
+                }
+            }
             // Drain all in-flight HTTP requests FIRST while live runtime hooks/sinks remain active.
             gw.shutdown().await;
             if let Some(rt) = live_runtime {
@@ -597,7 +679,8 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Commands::Doctor { dir, config, json } => {
-            let rep = run_doctor(&dir, config.as_deref())?;
+            let workspace_dir = resolve_doctor_workspace_dir(dir.as_deref(), config.as_deref());
+            let rep = run_doctor(&workspace_dir, config.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {

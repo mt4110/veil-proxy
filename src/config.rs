@@ -49,6 +49,8 @@ pub struct ServerSection {
     pub reuse_port: bool,
     #[serde(default = "default_graceful_shutdown_secs")]
     pub graceful_shutdown_secs: u64,
+    #[serde(default)]
+    pub handoff_socket_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
