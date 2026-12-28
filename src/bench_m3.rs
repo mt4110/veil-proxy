@@ -749,6 +749,7 @@ async fn run_c08(work_dir: &Path, http_n: usize) -> Result<C08Report> {
         persistent_max_chunks: u64::MAX / 4,
         persist_window_fragments: false,
         max_wal_entries: 4096,
+        ..Default::default()
     };
     let store = PersistentStateStore::open(&state_dir, high_budget)?;
     let chain = AntiEsrChain::new("c08_workload_attestation_digest_".repeat(2))?;

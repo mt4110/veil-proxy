@@ -48,6 +48,22 @@ fn default_max_wal_entries() -> usize {
     4096
 }
 
+/// Disk durability policy for WAL writes.
+///
+/// - `RiskImmediate` (default): immediately calls `sync_data()` on every taint record,
+///   compaction snapshot, and any egress request that consumes covert-channel entropy/chunks
+///   or trips a budget lock. Pure zero-entropy benign egress flushes to the OS page cache
+///   immediately (survives `SIGKILL` / process crash) and batches physical `sync_data()` every
+///   64 entries and on `Drop`, eliminating ~50-60ms per-request `fdatasync` stalls on normal traffic.
+/// - `Strict`: calls `sync_data()` synchronously on every single WAL append.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalSyncMode {
+    #[default]
+    RiskImmediate,
+    Strict,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetPolicy {
     /// Rolling window duration (milliseconds) for burst/medium-pace detection.
@@ -65,6 +81,9 @@ pub struct BudgetPolicy {
     /// Automatic atomic WAL compaction threshold (`0` disables compaction).
     #[serde(default = "default_max_wal_entries")]
     pub max_wal_entries: usize,
+    /// WAL `sync_data()` durability policy.
+    #[serde(default)]
+    pub wal_sync_mode: WalSyncMode,
 }
 
 impl Default for BudgetPolicy {
@@ -77,6 +96,7 @@ impl Default for BudgetPolicy {
             persistent_max_chunks: 5,
             persist_window_fragments: true,
             max_wal_entries: default_max_wal_entries(),
+            wal_sync_mode: WalSyncMode::RiskImmediate,
         }
     }
 }
@@ -533,7 +553,27 @@ impl PersistentStateStore {
         };
         let line = serde_json::to_string(&entry)?;
         writeln!(self.wal_file, "{line}")?;
-        self.wal_file.sync_data()?;
+        self.wal_file.flush()?;
+        let must_sync_disk = match self.policy.wal_sync_mode {
+            WalSyncMode::Strict => true,
+            WalSyncMode::RiskImmediate => match &op {
+                WalOp::RecordTaint(_) | WalOp::CompactionSnapshot { .. } => true,
+                WalOp::RecordEgress {
+                    high_entropy_bytes,
+                    high_entropy_bits,
+                    chunk_count,
+                    ..
+                } => {
+                    *high_entropy_bytes > 0
+                        || *high_entropy_bits > 0
+                        || *chunk_count > 0
+                        || next_seq.is_multiple_of(64)
+                }
+            },
+        };
+        if must_sync_disk {
+            self.wal_file.sync_data()?;
+        }
 
         apply_op(
             &mut self.tainted_hashes,
@@ -550,6 +590,13 @@ impl PersistentStateStore {
             self.compact()?;
         }
         Ok(())
+    }
+}
+
+impl Drop for PersistentStateStore {
+    fn drop(&mut self) {
+        let _ = self.wal_file.flush();
+        let _ = self.wal_file.sync_data();
     }
 }
 

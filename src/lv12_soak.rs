@@ -317,6 +317,7 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
         persistent_max_chunks: 10_000,
         persist_window_fragments: true,
         max_wal_entries: 512,
+        ..Default::default()
     };
     let mut store = PersistentStateStore::open(&state_dir, soak_budget.clone())?;
     let pre_chaos_taint_token = "SYNTHETIC-LV12-WAL-CHAOS-TAINT-MARKER-001";
