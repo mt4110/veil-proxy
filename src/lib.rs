@@ -18,6 +18,7 @@ pub mod handoff;
 pub mod keeper;
 pub mod lv12_soak;
 pub mod lv13_deception;
+pub mod macos_pf;
 pub mod mcp;
 pub mod memory_pin;
 pub mod onboarding;

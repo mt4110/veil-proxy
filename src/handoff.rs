@@ -36,12 +36,67 @@ const HANDOFF_MAGIC_REQ: &[u8] = b"VEIL_HANDOFF_V1\n";
 const HANDOFF_MAGIC_OK: &[u8] = b"OK\n";
 const HANDOFF_MAGIC_ACK: &[u8] = b"ACK\n";
 
-/// Validate that an adopted listening socket is a loopback TCP listener matching `expected_addr`
-/// (allowing `expected_addr.port() == 0` as a wildcard for ephemeral test ports).
+/// Validate that an adopted listening socket is a listening `SOCK_STREAM` loopback TCP socket
+/// matching `expected_addr` (allowing `expected_addr.port() == 0` as a wildcard for test ports).
 pub fn validate_adopted_listener(
     listener: &std::net::TcpListener,
     expected_addr: SocketAddr,
 ) -> Result<SocketAddr> {
+    #[cfg(unix)]
+    {
+        let fd = listener.as_raw_fd();
+        let mut sock_type: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut sock_type as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 || sock_type != libc::SOCK_STREAM {
+            return Err(anyhow!(
+                "refusing adopted FD that is not SOCK_STREAM (rc={rc}, type={sock_type})"
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut acceptconn: libc::c_int = 0;
+            let mut alen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let arc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ACCEPTCONN,
+                    (&mut acceptconn as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut alen,
+                )
+            };
+            if arc != 0 || acceptconn == 0 {
+                return Err(anyhow!(
+                    "refusing adopted FD that is not in listening state (SO_ACCEPTCONN={acceptconn})"
+                ));
+            }
+        }
+        // On all Unix platforms (including macOS where SO_ACCEPTCONN is ENOPROTOOPT), verify
+        // the FD is NOT an already-connected peer socket (`getpeername` must fail with ENOTCONN).
+        let mut peer_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let peer_rc = unsafe {
+            libc::getpeername(
+                fd,
+                (&mut peer_storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr>(),
+                &mut peer_len,
+            )
+        };
+        if peer_rc == 0 {
+            return Err(anyhow!(
+                "refusing adopted FD that is an already-connected socket rather than a listener"
+            ));
+        }
+    }
     let actual = listener
         .local_addr()
         .context("failed to query local_addr of adopted listener FD")?;
@@ -101,6 +156,101 @@ pub fn take_systemd_listen_fd(expected_addr: SocketAddr) -> Result<Option<std::n
 
 #[cfg(not(unix))]
 pub fn take_systemd_listen_fd(_expected_addr: SocketAddr) -> Result<Option<std::net::TcpListener>> {
+    Ok(None)
+}
+
+/// Adopt a macOS `launchd` socket-activated TCP listener via `launch_activate_socket(3)`.
+///
+/// Returns `Ok(None)` when not launched by `launchd` (`ESRCH`) or when the named socket is
+/// absent (`ENOENT`), falling back cleanly to `SCM_RIGHTS` handoff or direct loopback bind.
+#[cfg(target_os = "macos")]
+pub fn take_launchd_listen_fd(
+    socket_name: &str,
+    expected_addr: SocketAddr,
+) -> Result<Option<std::net::TcpListener>> {
+    use std::ffi::CString;
+    use std::ptr;
+
+    unsafe extern "C" {
+        fn launch_activate_socket(
+            name: *const libc::c_char,
+            fds: *mut *mut libc::c_int,
+            cnt: *mut usize,
+        ) -> libc::c_int;
+    }
+
+    let c_name =
+        CString::new(socket_name).map_err(|_| anyhow!("launchd socket name contains NUL byte"))?;
+    let mut fds_ptr: *mut libc::c_int = ptr::null_mut();
+    let mut cnt: usize = 0;
+
+    // SAFETY: `c_name` is a valid NUL-terminated string and `fds_ptr`/`cnt` are valid out-pointers.
+    let rc = unsafe { launch_activate_socket(c_name.as_ptr(), &mut fds_ptr, &mut cnt) };
+    if rc == libc::ESRCH || rc == libc::ENOENT {
+        return Ok(None);
+    }
+    if rc != 0 {
+        return Err(anyhow!(
+            "launch_activate_socket({socket_name}) failed with errno {rc}"
+        ));
+    }
+    if fds_ptr.is_null() || cnt == 0 {
+        if !fds_ptr.is_null() {
+            unsafe { libc::free(fds_ptr.cast::<libc::c_void>()) };
+        }
+        return Ok(None);
+    }
+
+    // SAFETY: `launch_activate_socket` returned `rc == 0` with `cnt` file descriptors allocated
+    // on the C heap; we copy them out and immediately `free(fds_ptr)`.
+    let fd_list: Vec<RawFd> = unsafe {
+        let slice = std::slice::from_raw_parts(fds_ptr, cnt);
+        let copied = slice.to_vec();
+        libc::free(fds_ptr.cast::<libc::c_void>());
+        copied
+    };
+
+    // Immediately wrap every valid returned FD in `OwnedFd` so no error path can leak descriptors,
+    // then scan all FDs to locate the one matching `expected_addr` (supporting dual-stack launchd).
+    let mut owned_fds: Vec<OwnedFd> = Vec::with_capacity(fd_list.len());
+    for raw_fd in fd_list {
+        if raw_fd >= 0 {
+            // SAFETY: `launch_activate_socket` transferred ownership of `raw_fd` to this process.
+            owned_fds.push(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        }
+    }
+    if owned_fds.is_empty() {
+        return Err(anyhow!(
+            "launch_activate_socket({socket_name}) returned no valid file descriptors"
+        ));
+    }
+
+    let mut last_err = anyhow!("no launchd socket matched {expected_addr}");
+    for owned in owned_fds {
+        if let Err(e) = set_cloexec(owned.as_raw_fd()) {
+            last_err = e;
+            continue;
+        }
+        let listener = std::net::TcpListener::from(owned);
+        match validate_adopted_listener(&listener, expected_addr) {
+            Ok(_) => {
+                listener.set_nonblocking(true)?;
+                return Ok(Some(listener));
+            }
+            Err(e) => {
+                last_err = e;
+                // `listener` drops here, closing non-matching extra FDs cleanly.
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn take_launchd_listen_fd(
+    _socket_name: &str,
+    _expected_addr: SocketAddr,
+) -> Result<Option<std::net::TcpListener>> {
     Ok(None)
 }
 
@@ -287,23 +437,38 @@ fn recv_fd_with_ok(sock: &UnixStream) -> Result<OwnedFd> {
     }
 
     let mut received: Option<OwnedFd> = None;
+    let mut cmsg_err: Option<anyhow::Error> = None;
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let min_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize;
-                if ((*cmsg).cmsg_len as usize) >= min_len {
-                    let fd = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>());
-                    if fd >= 0 {
+                let hdr_len = libc::CMSG_LEN(0) as usize;
+                let total_len = (*cmsg).cmsg_len as usize;
+                if total_len > hdr_len {
+                    let data_bytes = total_len - hdr_len;
+                    let fd_count = data_bytes / std::mem::size_of::<RawFd>();
+                    let data_ptr = libc::CMSG_DATA(cmsg);
+                    for i in 0..fd_count {
+                        let fd = std::ptr::read_unaligned(data_ptr.cast::<RawFd>().add(i));
+                        if fd < 0 {
+                            continue;
+                        }
                         let owned = OwnedFd::from_raw_fd(fd);
-                        set_cloexec(owned.as_raw_fd())?;
-                        received = Some(owned);
-                        break;
+                        if received.is_none() {
+                            match set_cloexec(owned.as_raw_fd()) {
+                                Ok(()) => received = Some(owned),
+                                Err(e) => cmsg_err = Some(e),
+                            }
+                        }
+                        // Any excess FDs in a multi-FD SCM_RIGHTS cmsg drop here immediately.
                     }
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
+    }
+    if let Some(e) = cmsg_err {
+        return Err(e);
     }
 
     received.ok_or_else(|| anyhow!("handoff peer sent OK without SCM_RIGHTS listener FD"))
@@ -314,16 +479,36 @@ fn recv_fd_with_ok(sock: &UnixStream) -> Result<OwnedFd> {
 ///
 /// - Returns `Ok(None)` on cold start (socket absent) or after an abrupt `SIGKILL` crash
 ///   (`ECONNREFUSED` -> automatically unlinks stale socket for clean recovery).
-/// - Returns `Ok(Some(TcpListener))` once the predecessor has stopped accepting, drained
-///   in-flight HTTP requests, synced its WAL store, and transferred the live listening FD.
+/// - Fails closed if `sock_path` is a symlink or non-socket file.
 #[cfg(unix)]
 pub fn request_listener_handoff(
     sock_path: &Path,
     expected_addr: SocketAddr,
     timeout: Duration,
 ) -> Result<Option<std::net::TcpListener>> {
-    if !sock_path.exists() {
-        return Ok(None);
+    use std::os::unix::fs::FileTypeExt;
+    match fs::symlink_metadata(sock_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow!(
+                "cannot stat handoff socket {}: {e}",
+                sock_path.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "refusing symlinked handoff socket path {}",
+                    sock_path.display()
+                ));
+            }
+            if !meta.file_type().is_socket() {
+                return Err(anyhow!(
+                    "refusing non-socket handoff path {}",
+                    sock_path.display()
+                ));
+            }
+        }
     }
 
     let mut stream = match UnixStream::connect(sock_path) {
@@ -574,5 +759,22 @@ mod tests {
             !sock_path.exists(),
             "stale socket file must be cleaned up automatically"
         );
+    }
+
+    #[test]
+    fn request_listener_handoff_rejects_symlink_socket_path() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("real.sock");
+        let _listener = UnixListener::bind(&target).unwrap();
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = request_listener_handoff(
+            &link,
+            "127.0.0.1:0".parse().unwrap(),
+            Duration::from_secs(2),
+        )
+        .expect_err("symlinked handoff socket must be rejected fail-closed");
+        assert!(err.to_string().contains("symlink"));
     }
 }
