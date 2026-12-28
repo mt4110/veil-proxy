@@ -872,19 +872,127 @@ mod kani_proofs {
     }
 }
 
-/// Direct production helper: rejects cloud metadata / IMDS endpoints (`R-04`, `H-5`).
+fn is_imds_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_link_local() || ip == std::net::Ipv4Addr::new(100, 100, 100, 200)
+}
+
+fn parse_legacy_ipv4_part(part: &str) -> Option<(u32, bool)> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok().map(|v| (v, true));
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
+        return u32::from_str_radix(part, 8).ok().map(|v| (v, true));
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u32>().ok().map(|v| (v, false))
+}
+
+fn parse_legacy_ipv4(host: &str) -> Option<(std::net::Ipv4Addr, bool)> {
+    if host.is_empty() {
+        return None;
+    }
+    let mut parts = [(0u32, false); 4];
+    let mut count = 0usize;
+    for seg in host.split('.') {
+        if count >= 4 {
+            return None;
+        }
+        parts[count] = parse_legacy_ipv4_part(seg)?;
+        count += 1;
+    }
+    match count {
+        1 => Some((std::net::Ipv4Addr::from(parts[0].0), true)),
+        2 => {
+            if parts[0].0 <= 0xff && parts[1].0 <= 0x00ff_ffff {
+                Some((
+                    std::net::Ipv4Addr::from((parts[0].0 << 24) | parts[1].0),
+                    true,
+                ))
+            } else {
+                None
+            }
+        }
+        3 => {
+            if parts[0].0 <= 0xff && parts[1].0 <= 0xff && parts[2].0 <= 0xffff {
+                Some((
+                    std::net::Ipv4Addr::from((parts[0].0 << 24) | (parts[1].0 << 16) | parts[2].0),
+                    true,
+                ))
+            } else {
+                None
+            }
+        }
+        4 => {
+            if parts[0].0 <= 0xff && parts[1].0 <= 0xff && parts[2].0 <= 0xff && parts[3].0 <= 0xff
+            {
+                let non_canon = parts[0].1 || parts[1].1 || parts[2].1 || parts[3].1;
+                Some((
+                    std::net::Ipv4Addr::new(
+                        parts[0].0 as u8,
+                        parts[1].0 as u8,
+                        parts[2].0 as u8,
+                        parts[3].0 as u8,
+                    ),
+                    non_canon,
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_non_canonical_ip_host(host: &str) -> bool {
+    let h = host.strip_prefix('[').unwrap_or(host);
+    let h = h.strip_suffix(']').unwrap_or(h).trim_end_matches('.');
+    parse_legacy_ipv4(h).is_some_and(|(_, non_canon)| non_canon)
+}
+
+fn has_control_or_whitespace(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] <= 0x20 || bytes[i] == 0x7f {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Direct production helper: rejects cloud metadata / IMDS endpoints (`R-04`, `H-5`),
+/// including IPv4-mapped IPv6 (`::ffff:169.254.169.254`), octal/hex/decimal IPv4 encodings,
+/// uppercase variants, and trailing FQDN dots.
 pub fn is_imds_or_metadata_host(host: &str) -> bool {
     let h = host.strip_prefix('[').unwrap_or(host);
-    let h = h.strip_suffix(']').unwrap_or(h);
-    matches!(
-        h,
-        "169.254.169.254"
-            | "169.254.170.2"
-            | "fd00:ec2::254"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "100.100.100.200"
-    )
+    let h = h.strip_suffix(']').unwrap_or(h).trim_end_matches('.');
+    if h.eq_ignore_ascii_case("metadata.google.internal")
+        || h.eq_ignore_ascii_case("metadata.goog")
+        || h.eq_ignore_ascii_case("metadata.azure.internal")
+    {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_imds_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                    || v6.to_ipv4_mapped().is_some_and(is_imds_ipv4)
+            }
+        };
+    }
+    parse_legacy_ipv4(h).is_some_and(|(v4, _)| is_imds_ipv4(v4))
 }
 
 fn has_at_sign(bytes: &[u8]) -> bool {
@@ -899,7 +1007,8 @@ fn has_at_sign(bytes: &[u8]) -> bool {
 }
 
 /// Direct production URL validator called by `veil-proxy::config::validate_upstream_url`.
-/// Rejects userinfo (`@`), cloud IMDS hosts, non-HTTPS remote schemes, and empty hosts.
+/// Rejects control characters, userinfo (`@`), cloud IMDS hosts, non-canonical IPv4 encodings,
+/// non-HTTPS remote schemes, and empty hosts.
 pub fn validate_upstream_url_parts(
     scheme: &str,
     authority: &str,
@@ -909,11 +1018,20 @@ pub fn validate_upstream_url_parts(
     if host.is_empty() {
         return Err("upstream_base_url missing host");
     }
+    if has_control_or_whitespace(scheme.as_bytes())
+        || has_control_or_whitespace(authority.as_bytes())
+        || has_control_or_whitespace(host.as_bytes())
+    {
+        return Err("upstream_base_url contains control or whitespace characters");
+    }
     if has_at_sign(authority.as_bytes()) {
         return Err("upstream_base_url must not contain userinfo");
     }
     if is_imds_or_metadata_host(host) {
         return Err("upstream_base_url pointing to cloud metadata/IMDS endpoint is forbidden");
+    }
+    if is_non_canonical_ip_host(host) {
+        return Err("upstream_base_url uses non-canonical IP encoding");
     }
     match scheme {
         "https" => Ok(()),
