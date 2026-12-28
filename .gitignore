@@ -1,4 +1,6 @@
 /target
+/formal/target
+/formal/Cargo.lock
 .DS_Store
 *.swp
 *.tmp

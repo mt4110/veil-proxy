@@ -21,7 +21,9 @@ use veil_proxy::gateway::{
     spawn_gateway_with_handoff, GatewayConfig, GatewayState, IndependentHttpSink, ListenerOptions,
     UpstreamTlsConfig,
 };
-use veil_proxy::handoff::{request_listener_handoff, take_systemd_listen_fd};
+use veil_proxy::handoff::{
+    request_listener_handoff, take_launchd_listen_fd, take_systemd_listen_fd,
+};
 use veil_proxy::keeper::render_whitelist_profile;
 use veil_proxy::lv12_soak::{run_lv12_soak_suite, Lv12SoakOptions};
 use veil_proxy::lv13_deception::{run_lv13_deception_suite, Lv13DeceptionOptions};
@@ -366,10 +368,41 @@ async fn main() -> Result<()> {
                 handoff_socket,
             } = *serve_args;
 
-            // Resolve listen address & handoff socket BEFORE opening PersistentStateStore so an
-            // incoming SCM_RIGHTS handoff forces the predecessor to drain in-flight requests and
-            // flush+sync its WAL first (eliminating WAL races and preserving cross-reload stealth windows).
+            // Validate static CLI arguments BEFORE taking over any live listener FD via
+            // systemd/launchd/SCM_RIGHTS so a mistyped reload command can never steal and drop
+            // a running daemon's listening socket.
             let loaded_file_cfg = if let Some(cfg_path) = config.as_deref() {
+                let mut rejected_flags = Vec::new();
+                if presign_manifest.is_some() {
+                    rejected_flags.push("--presign-manifest");
+                }
+                if presign_public_key.is_some() {
+                    rejected_flags.push("--presign-public-key");
+                }
+                if broker_handle.is_some() {
+                    rejected_flags.push("--broker-handle");
+                }
+                if broker_secret_env.is_some() {
+                    rejected_flags.push("--broker-secret-env");
+                }
+                if enable_mcp_gate {
+                    rejected_flags.push("--enable-mcp-gate");
+                }
+                if mcp_pin_store.is_some() {
+                    rejected_flags.push("--mcp-pin-store");
+                }
+                if local_auth_token.is_some() {
+                    rejected_flags.push("--local-auth-token");
+                }
+                if upstream_ca_pem.is_some() {
+                    rejected_flags.push("--upstream-ca-pem");
+                }
+                if !rejected_flags.is_empty() {
+                    return Err(anyhow!(
+                        "refusing to silently ignore CLI security flag(s) [{}] when --config is set; configure them in veil-proxy.toml or omit --config",
+                        rejected_flags.join(", ")
+                    ));
+                }
                 let file_cfg = ProxyConfigFile::load_from_path(cfg_path)?;
                 let base_dir = cfg_path
                     .parent()
@@ -378,6 +411,29 @@ async fn main() -> Result<()> {
                     .to_path_buf();
                 Some((file_cfg, base_dir))
             } else {
+                if !listen.ip().is_loopback() {
+                    return Err(anyhow!(
+                        "veil-proxy serve --listen must bind to a loopback address (got {})",
+                        listen
+                    ));
+                }
+                let upstream_ref = upstream.as_deref().ok_or_else(|| {
+                    anyhow!("--upstream is required when --config is not provided")
+                })?;
+                veil_proxy::config::validate_upstream_url(
+                    upstream_ref,
+                    allow_insecure_http_loopback,
+                )?;
+                if let Some(manifest_path) = presign_manifest.as_deref() {
+                    let pub_path = presign_public_key.as_deref().ok_or_else(|| {
+                        anyhow!("--presign-manifest requires --presign-public-key")
+                    })?;
+                    veil_proxy::serve_runtime::verify_presign_manifest_paths(
+                        manifest_path,
+                        pub_path,
+                        presign_min_epoch,
+                    )?;
+                }
                 None
             };
             let effective_listen = loaded_file_cfg
@@ -409,6 +465,10 @@ async fn main() -> Result<()> {
             let (adopted_listener, adoption_source) =
                 if let Some(sd_listener) = take_systemd_listen_fd(effective_listen)? {
                     (Some(sd_listener), "systemd_listen_fds")
+                } else if let Some(ld_listener) =
+                    take_launchd_listen_fd("veil_proxy_http", effective_listen)?
+                {
+                    (Some(ld_listener), "launchd_socket")
                 } else if let Some(ref sock_path) = effective_handoff_socket {
                     let sp = sock_path.clone();
                     let adopted = tokio::task::spawn_blocking(move || {
@@ -440,26 +500,9 @@ async fn main() -> Result<()> {
                     veil_proxy::serve_runtime::build_live_serve_gateway(&file_cfg, &base_dir)?;
                 (gw_state, Some(rt), opts)
             } else {
-                if !listen.ip().is_loopback() {
-                    return Err(anyhow!(
-                        "veil-proxy serve --listen must bind to a loopback address (got {})",
-                        listen
-                    ));
-                }
                 let upstream = upstream.ok_or_else(|| {
                     anyhow!("--upstream is required when --config is not provided")
                 })?;
-                veil_proxy::config::validate_upstream_url(&upstream, allow_insecure_http_loopback)?;
-                if let Some(manifest_path) = presign_manifest.as_deref() {
-                    let pub_path = presign_public_key.as_deref().ok_or_else(|| {
-                        anyhow!("--presign-manifest requires --presign-public-key")
-                    })?;
-                    veil_proxy::serve_runtime::verify_presign_manifest_paths(
-                        manifest_path,
-                        pub_path,
-                        presign_min_epoch,
-                    )?;
-                }
                 let rule_profile = match profile.as_str() {
                     "full_default" => RuleProfile::FullDefault,
                     "no_unlabeled_pii" => RuleProfile::NoUnlabeledPii,

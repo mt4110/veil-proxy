@@ -416,6 +416,13 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
     );
     write_file_mode(&systemd_path, systemd_unit.as_bytes(), 0o644, opts.force)?;
 
+    let xml_escape = |s: &str| -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
     let launchd_path = deploy_dir.join("com.veil.proxy.plist");
     let launchd_plist = format!(
         concat!(
@@ -433,10 +440,21 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
             "  </array>\n",
             "  <key>RunAtLoad</key><true/>\n",
             "  <key>KeepAlive</key><true/>\n",
+            "  <key>Sockets</key>\n",
+            "  <dict>\n",
+            "    <key>veil_proxy_http</key>\n",
+            "    <dict>\n",
+            "      <key>SockType</key><string>stream</string>\n",
+            "      <key>SockFamily</key><string>IPv4</string>\n",
+            "      <key>SockNodeName</key><string>127.0.0.1</string>\n",
+            "      <key>SockServiceName</key><string>{port}</string>\n",
+            "    </dict>\n",
+            "  </dict>\n",
             "</dict>\n",
             "</plist>\n"
         ),
-        cfg = config_path.display()
+        cfg = xml_escape(&config_path.to_string_lossy()),
+        port = opts.listen_addr.port()
     );
     write_file_mode(&launchd_path, launchd_plist.as_bytes(), 0o644, opts.force)?;
 
