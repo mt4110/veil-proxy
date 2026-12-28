@@ -312,6 +312,14 @@ impl PersistentStateStore {
         fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0)
     }
 
+    /// Flush and `sync_data()` all pending WAL writes immediately (used before `SCM_RIGHTS`
+    /// listener handoff so the successor process observes 100% of prior taint/stealth/budget state).
+    pub fn flush_and_sync(&mut self) -> Result<()> {
+        self.wal_file.flush()?;
+        self.wal_file.sync_data()?;
+        Ok(())
+    }
+
     /// Atomically compact the hash-chained WAL into a single `CompactionSnapshot` entry
     /// preserving `seq`, `head_hash` chain continuity, all taint digests, and all destination
     /// budgets/locks/sliding windows.
@@ -551,8 +559,10 @@ impl PersistentStateStore {
             entry_hash: entry_hash.clone(),
             op: op.clone(),
         };
-        let line = serde_json::to_string(&entry)?;
-        writeln!(self.wal_file, "{line}")?;
+        let mut buf = serde_json::to_vec(&entry)?;
+        buf.push(b'\n');
+        // Single `write_all` with O_APPEND keeps each WAL record atomic against SIGKILL tearing.
+        self.wal_file.write_all(&buf)?;
         self.wal_file.flush()?;
         let must_sync_disk = match self.policy.wal_sync_mode {
             WalSyncMode::Strict => true,
