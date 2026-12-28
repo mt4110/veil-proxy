@@ -168,6 +168,59 @@ fn is_rfc4122_uuid(s: &str) -> bool {
             return false;
         }
     }
+    // Enforce RFC 4122 / RFC 9562 version (1..=8) and variant (8/9/a/b) bits
+    // so arbitrary 128-bit random hex blobs cannot masquerade as UUIDs.
+    let version_ok = matches!(b[14], b'1'..=b'8');
+    let variant_ok = matches!(b[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B');
+    version_ok && variant_ok
+}
+
+fn is_ascii_vowel(b: u8) -> bool {
+    matches!(
+        b.to_ascii_lowercase(),
+        b'a' | b'e' | b'i' | b'o' | b'u' | b'y'
+    )
+}
+
+/// Distinguishes plausible natural-language / API identifier words from
+/// random Base26 covert-channel chunks (e.g. `xqjvkmwp`, `rtbznyhd`).
+fn looks_like_natural_alpha_word(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    if b.is_empty() || b.len() > 20 || !b.iter().all(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    if b.len() <= 4 {
+        return true;
+    }
+    let mut vowels = 0usize;
+    let mut rare = 0usize;
+    let mut max_consonant_run = 0usize;
+    let mut cur_consonant_run = 0usize;
+    for &ch in b {
+        let lc = ch.to_ascii_lowercase();
+        if is_ascii_vowel(lc) {
+            vowels += 1;
+            cur_consonant_run = 0;
+        } else {
+            cur_consonant_run += 1;
+            if cur_consonant_run > max_consonant_run {
+                max_consonant_run = cur_consonant_run;
+            }
+        }
+        if matches!(lc, b'j' | b'k' | b'q' | b'v' | b'w' | b'x' | b'z') {
+            rare += 1;
+        }
+    }
+    if vowels == 0 || (b.len() >= 9 && vowels * 5 < b.len()) {
+        return false;
+    }
+    if max_consonant_run >= 5 {
+        return false;
+    }
+    // Random base26 chunks carry high density of rare English letters (j,k,q,v,w,x,z).
+    if b.len() >= 6 && rare * 10 >= b.len() * 4 {
+        return false;
+    }
     true
 }
 
@@ -308,15 +361,23 @@ fn is_rfc6838_mime_type(s: &str) -> bool {
         })
 }
 
+/// Maximum RFC 4122 UUIDs exempted from Shannon entropy accounting per request.
+/// Prevents covert-channel exfiltration by packing arbitrary 128-bit payloads as UUID lists.
+pub const MAX_EXEMPT_UUIDS_PER_REQUEST: usize = 4;
+
+/// Maximum structured benign tokens exempted from Shannon entropy accounting per request.
+pub const MAX_EXEMPT_TOKENS_PER_REQUEST: usize = 32;
+
 /// Returns `true` when `s` is clearly a benign structured business/API token
 /// (plain English/ASCII word, `snake_case`, `kebab-case`, `camelCase`, `UPPER_SNAKE_CASE`,
 /// uppercase status/verb word, RFC 4122 UUID, ISO date, semver, RFC 6838 MIME type, URL path,
 /// or structured run ID) that should NOT consume the covert-channel Shannon entropy budget.
 ///
 /// NOTE: Sliding-window reassembly and recursive DLP decoding (`Phase 1` & `Phase 2`)
-/// still inspect all strings regardless of this function.
+/// still inspect all strings regardless of this function, and `analyze_stealth` enforces
+/// per-request exemption caps (`MAX_EXEMPT_UUIDS_PER_REQUEST`, `MAX_EXEMPT_TOKENS_PER_REQUEST`).
 pub fn is_benign_structured_token(s: &str) -> bool {
-    if s.len() < 4 || s.len() > 128 {
+    if s.len() < 4 || s.len() > 80 {
         return false;
     }
     if has_known_secret_prefix(s) {
@@ -333,20 +394,26 @@ pub fn is_benign_structured_token(s: &str) -> bool {
         return true;
     }
     // Plain lowercase word (e.g. "sync", "completed", "assistant", "catalog")
-    if s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase()) {
+    if s.len() <= 20
+        && s.bytes().all(|b| b.is_ascii_lowercase())
+        && looks_like_natural_alpha_word(s)
+    {
         return true;
     }
     // Plain uppercase status/verb enum word without digits (e.g. "POST", "COMPLETED", "APPROVED")
-    if s.len() <= 24
+    if s.len() <= 20
         && s.bytes().all(|b| b.is_ascii_uppercase())
-        && s.bytes()
-            .any(|b| matches!(b, b'A' | b'E' | b'I' | b'O' | b'U' | b'Y'))
+        && looks_like_natural_alpha_word(s)
     {
         return true;
     }
     // TitleCase word (e.g. "Success", "Pending", "Tokyo", "Assistant")
     let b = s.as_bytes();
-    if s.len() <= 32 && b[0].is_ascii_uppercase() && b[1..].iter().all(u8::is_ascii_lowercase) {
+    if s.len() <= 20
+        && b[0].is_ascii_uppercase()
+        && b[1..].iter().all(u8::is_ascii_lowercase)
+        && looks_like_natural_alpha_word(s)
+    {
         return true;
     }
     // Strict camelCase identifier without digits/symbols (e.g. "requestId", "createdAt")
@@ -356,12 +423,13 @@ pub fn is_benign_structured_token(s: &str) -> bool {
     // UPPER_SNAKE_CASE enum constant (contains `_`; never valid Base32/Hex)
     if s.contains('_') && !s.contains('-') && !s.contains('/') && !s.contains('.') {
         let segs: Vec<&str> = s.split('_').collect();
-        if segs.len() >= 2
+        if (2..=6).contains(&segs.len())
             && segs.iter().all(|seg| {
                 !seg.is_empty()
-                    && seg.len() <= 24
-                    && (seg.bytes().all(|c| c.is_ascii_uppercase())
-                        || seg.bytes().all(|c| c.is_ascii_digit()))
+                    && seg.len() <= 20
+                    && ((seg.bytes().all(|c| c.is_ascii_uppercase())
+                        && looks_like_natural_alpha_word(seg))
+                        || (seg.len() <= 6 && seg.bytes().all(|c| c.is_ascii_digit())))
             })
         {
             return true;
@@ -374,11 +442,13 @@ pub fn is_benign_structured_token(s: &str) -> bool {
     if has_delim {
         let trimmed = s.trim_start_matches('/');
         let segs: Vec<&str> = trimmed.split(['_', '-', '.', '/']).collect();
-        if segs.len() >= 2 && segs.iter().all(|seg| !seg.is_empty() && seg.len() <= 24) {
+        if (2..=8).contains(&segs.len())
+            && segs.iter().all(|seg| !seg.is_empty() && seg.len() <= 20)
+        {
             let allow_upper_code = s.contains('-') || s.contains('/') || s.contains('.');
             let all_benign_segs = segs.iter().all(|seg| {
-                seg.bytes().all(|c| c.is_ascii_lowercase())
-                    || (seg.len() <= 8 && seg.bytes().all(|c| c.is_ascii_digit()))
+                (seg.bytes().all(|c| c.is_ascii_lowercase()) && looks_like_natural_alpha_word(seg))
+                    || (seg.len() <= 6 && seg.bytes().all(|c| c.is_ascii_digit()))
                     || is_lower_word_with_short_digits(seg)
                     || (allow_upper_code && is_upper_code_with_opt_digits(seg))
             });
@@ -440,9 +510,25 @@ pub fn analyze_stealth(
     // evade accounting under a fixed >2.0 threshold.
     let mut total_bits = 0.0;
     let mut high_entropy_bytes = 0usize;
+    let mut exempt_uuids = 0usize;
+    let mut exempt_tokens = 0usize;
     for f in &fragments {
-        if !is_covert_chunk_shape(f) || is_benign_structured_token(f) {
+        if !is_covert_chunk_shape(f) {
             continue;
+        }
+        if is_benign_structured_token(f) {
+            if is_rfc4122_uuid(f) {
+                if exempt_uuids < MAX_EXEMPT_UUIDS_PER_REQUEST
+                    && exempt_tokens < MAX_EXEMPT_TOKENS_PER_REQUEST
+                {
+                    exempt_uuids += 1;
+                    exempt_tokens += 1;
+                    continue;
+                }
+            } else if exempt_tokens < MAX_EXEMPT_TOKENS_PER_REQUEST {
+                exempt_tokens += 1;
+                continue;
+            }
         }
         let h = shannon_entropy_per_char(f);
         let max_h = (f.len().min(64) as f64).log2().max(1.0);

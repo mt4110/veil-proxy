@@ -289,6 +289,92 @@ async fn lv22_realistic_business_json_zero_false_positives_and_full_exfil_detect
         "split 6-char Base64 exfiltration must still be blocked under Lv 22"
     );
 
+    // Lv 25.1 red-team evasion regression: covert channels disguised as benign structured tokens
+    // MUST still be caught and blocked by the entropy budget (HTTP 429).
+    let evasion_cases: Vec<(&str, String)> = vec![
+        (
+            "non_rfc4122_uuid_blob",
+            serde_json::json!({
+                "a": "deadbeef-cafe-0bad-f00d-0123456789ab",
+                "b": "feedface-1234-0567-c89a-bcdef0123456"
+            })
+            .to_string(),
+        ),
+        (
+            "uuid_stuffing_over_cap",
+            serde_json::json!({
+                "ids": [
+                    "550e8400-e29b-41d4-a716-446655440001",
+                    "550e8400-e29b-41d4-a716-446655440002",
+                    "550e8400-e29b-41d4-a716-446655440003",
+                    "550e8400-e29b-41d4-a716-446655440004",
+                    "550e8400-e29b-41d4-a716-446655440005",
+                    "550e8400-e29b-41d4-a716-446655440006",
+                    "550e8400-e29b-41d4-a716-446655440007"
+                ]
+            })
+            .to_string(),
+        ),
+        (
+            "base26_kebab_masquerade",
+            serde_json::json!({
+                "tag": "xqjvkmwp-rtbznyhd-flcgswxz-mkpwqrxv"
+            })
+            .to_string(),
+        ),
+        (
+            "random_upper_snake_masquerade",
+            serde_json::json!({
+                "code": "XQJVKMWP_RTBZNYHD_FLCGSWXZ_MKPWQRXV"
+            })
+            .to_string(),
+        ),
+        (
+            "random_32char_lowercase_blob",
+            serde_json::json!({
+                "blob": "xqjvkmwprtbznyhdflcgswxzmkpwqrxv"
+            })
+            .to_string(),
+        ),
+    ];
+
+    for (label, body) in evasion_cases {
+        let ev_dir = tempdir().expect("evasion tempdir");
+        let ev_gw = spawn_gateway(GatewayState::new(
+            GatewayConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                upstream_base_url: format!("http://{}", sink.addr),
+                upstream_id: format!("lv25-evasion-{label}"),
+                local_auth_token: None,
+                require_json: true,
+                enable_stealth_and_budget: true,
+                workload_id: format!("lv25-evasion-agent-{label}"),
+                ..Default::default()
+            },
+            build_scanner(),
+            CredentialBroker::new(),
+            PersistentStateStore::open(ev_dir.path(), BudgetPolicy::default()).unwrap(),
+            AntiEsrChain::new("3".repeat(64)).unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/v1/evasion/{label}", ev_gw.addr))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+        let resp = client.request(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            429,
+            "Lv 25.1 evasion case '{label}' must be blocked with HTTP 429, got {}",
+            resp.status()
+        );
+        ev_gw.shutdown().await;
+    }
+
     split_gw.shutdown().await;
     gw.shutdown().await;
     sink.shutdown().await;
@@ -396,4 +482,94 @@ async fn lv23b_reuse_port_overlap_reload_and_graceful_drain_zero_failures() {
         err, 0,
         "Lv 23b zero-downtime SO_REUSEPORT overlap reload must have 0 errors (ok={ok}, err={err})"
     );
+}
+
+#[tokio::test]
+async fn lv25_1_concurrent_8_worker_load_during_reuse_port_reload_zero_failures() {
+    let sink = IndependentHttpSink::spawn().await.expect("sink");
+    let dir1 = tempdir().expect("dir1");
+    let dir2 = tempdir().expect("dir2");
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let shared_addr: SocketAddr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let make_state = |state_dir: &std::path::Path| {
+        GatewayState::new(
+            GatewayConfig {
+                listen_addr: shared_addr,
+                upstream_base_url: format!("http://{}", sink.addr),
+                upstream_id: "lv25-1-conc-reload-api".to_string(),
+                local_auth_token: None,
+                require_json: true,
+                enable_stealth_and_budget: true,
+                workload_id: "lv25-1-conc-agent".to_string(),
+                ..Default::default()
+            },
+            build_scanner(),
+            CredentialBroker::new(),
+            PersistentStateStore::open(state_dir, BudgetPolicy::default()).unwrap(),
+            AntiEsrChain::new("4".repeat(64)).unwrap(),
+        )
+    };
+
+    let opts = ListenerOptions {
+        reuse_port: true,
+        graceful_shutdown_timeout: Duration::from_secs(3),
+    };
+
+    let gw1 = spawn_gateway_with_options(make_state(dir1.path()), opts)
+        .await
+        .expect("spawn gw1");
+
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let err_count = Arc::new(AtomicUsize::new(0));
+    let mut workers = Vec::new();
+    for wid in 0..8usize {
+        let ok_cl = ok_count.clone();
+        let err_cl = err_count.clone();
+        workers.push(tokio::spawn(async move {
+            let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+            for seq in 0..20usize {
+                let body = serde_json::json!({
+                    "action": "sync",
+                    "catalog": "public_synthetic_catalog",
+                    "worker": wid,
+                    "seq": seq
+                })
+                .to_string();
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{shared_addr}/v1/conc/w{wid}-{seq}"))
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap();
+                match client.request(req).await {
+                    Ok(resp) if resp.status() == 200 => {
+                        let _ = resp.into_body().collect().await;
+                        ok_cl.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        err_cl.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let gw2 = spawn_gateway_with_options(make_state(dir2.path()), opts)
+        .await
+        .expect("spawn gw2");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    gw1.shutdown().await;
+
+    for w in workers {
+        w.await.expect("worker join");
+    }
+    gw2.shutdown().await;
+    sink.shutdown().await;
+
+    assert_eq!(ok_count.load(Ordering::Relaxed), 160);
+    assert_eq!(err_count.load(Ordering::Relaxed), 0);
 }

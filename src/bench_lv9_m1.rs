@@ -963,6 +963,7 @@ async fn run_q02_soak(
         persistent_max_chunks: u64::MAX / 4,
         persist_window_fragments: false,
         max_wal_entries: 1024,
+        ..Default::default()
     };
     let store = PersistentStateStore::open(&soak_dir, soak_budget.clone())?;
     let chain = AntiEsrChain::new("q02_soak_attest_".repeat(4))?.with_max_retained_entries(2048);

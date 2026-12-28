@@ -101,8 +101,9 @@ struct ServeArgs {
     #[arg(long, default_value_t = false)]
     reuse_port: bool,
     /// Maximum seconds to drain in-flight HTTP requests on SIGTERM/SIGINT before exiting
-    #[arg(long, default_value_t = 5)]
-    graceful_shutdown_secs: u64,
+    /// (overrides config file when explicitly supplied; defaults to 5s in bare CLI mode)
+    #[arg(long)]
+    graceful_shutdown_secs: Option<u64>,
     /// Optional path to atomically write JSON readiness metadata once the listener is bound
     #[arg(long)]
     ready_file: Option<PathBuf>,
@@ -363,7 +364,9 @@ async fn main() -> Result<()> {
                 let opts = ListenerOptions {
                     reuse_port: reuse_port || file_cfg.server.reuse_port,
                     graceful_shutdown_timeout: Duration::from_secs(
-                        file_cfg.server.graceful_shutdown_secs.max(1),
+                        graceful_shutdown_secs
+                            .unwrap_or(file_cfg.server.graceful_shutdown_secs)
+                            .max(1),
                     ),
                 };
                 let (gw_state, rt) =
@@ -459,7 +462,9 @@ async fn main() -> Result<()> {
                 )?;
                 let opts = ListenerOptions {
                     reuse_port,
-                    graceful_shutdown_timeout: Duration::from_secs(graceful_shutdown_secs.max(1)),
+                    graceful_shutdown_timeout: Duration::from_secs(
+                        graceful_shutdown_secs.unwrap_or(5).max(1),
+                    ),
                 };
                 (gw_state, None, opts)
             };
@@ -470,14 +475,15 @@ async fn main() -> Result<()> {
                         fs::create_dir_all(parent)?;
                     }
                 }
+                let pid = std::process::id();
                 let payload = serde_json::json!({
                     "status": "ready",
-                    "pid": std::process::id(),
+                    "pid": pid,
                     "listen": gw.addr.to_string(),
                     "reuse_port": listener_opts.reuse_port,
                 })
                 .to_string();
-                let tmp = rf.with_extension("ready.tmp");
+                let tmp = rf.with_extension(format!("pid{pid}.ready.tmp"));
                 fs::write(&tmp, format!("{payload}\n"))?;
                 fs::rename(&tmp, &rf)?;
             }
@@ -486,10 +492,11 @@ async fn main() -> Result<()> {
                 gw.addr, listener_opts.reuse_port
             );
             wait_for_shutdown_signal().await?;
+            // Drain all in-flight HTTP requests FIRST while live runtime hooks/sinks remain active.
+            gw.shutdown().await;
             if let Some(rt) = live_runtime {
                 rt.shutdown().await;
             }
-            gw.shutdown().await;
         }
         Commands::ExecManifestSuite {
             bin,
