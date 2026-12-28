@@ -18,7 +18,8 @@ use veil_proxy::exec_guard::{
     run_f03_exec_guard_suite, run_q06_exec_manifest_suite, run_seccomp_probe_child,
 };
 use veil_proxy::gateway::{
-    spawn_gateway, GatewayConfig, GatewayState, IndependentHttpSink, UpstreamTlsConfig,
+    spawn_gateway_with_options, GatewayConfig, GatewayState, IndependentHttpSink, ListenerOptions,
+    UpstreamTlsConfig,
 };
 use veil_proxy::keeper::render_whitelist_profile;
 use veil_proxy::lv12_soak::{run_lv12_soak_suite, Lv12SoakOptions};
@@ -96,6 +97,15 @@ struct ServeArgs {
     presign_min_epoch: u64,
     #[arg(long, default_value_t = true)]
     inspect_responses: bool,
+    /// Enable SO_REUSEPORT on the loopback TCP listener for zero-downtime overlapping reload
+    #[arg(long, default_value_t = false)]
+    reuse_port: bool,
+    /// Maximum seconds to drain in-flight HTTP requests on SIGTERM/SIGINT before exiting
+    #[arg(long, default_value_t = 5)]
+    graceful_shutdown_secs: u64,
+    /// Optional path to atomically write JSON readiness metadata once the listener is bound
+    #[arg(long)]
+    ready_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -341,15 +351,24 @@ async fn main() -> Result<()> {
                 presign_public_key,
                 presign_min_epoch,
                 inspect_responses,
+                reuse_port,
+                graceful_shutdown_secs,
+                ready_file,
             } = *serve_args;
-            let (state, live_runtime) = if let Some(cfg_path) = config {
+            let (state, live_runtime, listener_opts) = if let Some(cfg_path) = config {
                 let file_cfg = ProxyConfigFile::load_from_path(&cfg_path)?;
                 let base_dir = cfg_path
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new("."));
+                let opts = ListenerOptions {
+                    reuse_port: reuse_port || file_cfg.server.reuse_port,
+                    graceful_shutdown_timeout: Duration::from_secs(
+                        file_cfg.server.graceful_shutdown_secs.max(1),
+                    ),
+                };
                 let (gw_state, rt) =
                     veil_proxy::serve_runtime::build_live_serve_gateway(&file_cfg, base_dir)?;
-                (gw_state, Some(rt))
+                (gw_state, Some(rt), opts)
             } else {
                 if !listen.ip().is_loopback() {
                     return Err(anyhow!(
@@ -438,11 +457,35 @@ async fn main() -> Result<()> {
                     None,
                     None,
                 )?;
-                (gw_state, None)
+                let opts = ListenerOptions {
+                    reuse_port,
+                    graceful_shutdown_timeout: Duration::from_secs(graceful_shutdown_secs.max(1)),
+                };
+                (gw_state, None, opts)
             };
-            let gw = spawn_gateway(state).await?;
-            eprintln!("veil-proxy listening on http://{}", gw.addr);
-            tokio::signal::ctrl_c().await?;
+            let gw = spawn_gateway_with_options(state, listener_opts).await?;
+            if let Some(rf) = ready_file {
+                if let Some(parent) = rf.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                let payload = serde_json::json!({
+                    "status": "ready",
+                    "pid": std::process::id(),
+                    "listen": gw.addr.to_string(),
+                    "reuse_port": listener_opts.reuse_port,
+                })
+                .to_string();
+                let tmp = rf.with_extension("ready.tmp");
+                fs::write(&tmp, format!("{payload}\n"))?;
+                fs::rename(&tmp, &rf)?;
+            }
+            eprintln!(
+                "veil-proxy listening on http://{} (reuse_port={})",
+                gw.addr, listener_opts.reuse_port
+            );
+            wait_for_shutdown_signal().await?;
             if let Some(rt) = live_runtime {
                 rt.shutdown().await;
             }
@@ -907,4 +950,24 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res?;
+            }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
 }

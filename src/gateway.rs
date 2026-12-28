@@ -44,11 +44,12 @@ use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio_rustls::TlsConnector;
 
 /// Streaming or buffered response body served by `veil-proxy`.
@@ -279,6 +280,62 @@ pub fn build_tls_connector(custom_ca_pem: Option<&[u8]>) -> Result<TlsConnector>
     Ok(TlsConnector::from(Arc::new(tls_cfg)))
 }
 
+/// Listener and graceful shutdown options for zero-downtime rolling reloads (`SO_REUSEPORT` + drain).
+#[derive(Clone, Copy, Debug)]
+pub struct ListenerOptions {
+    /// Enable `SO_REUSEPORT` (and `SO_REUSEADDR`) on the loopback TCP listener so a new
+    /// `veil-proxy` process can bind and warm up on the same address before the old one drains.
+    pub reuse_port: bool,
+    /// Maximum time `RunningGateway::shutdown()` waits for in-flight HTTP requests to finish.
+    pub graceful_shutdown_timeout: Duration,
+}
+
+impl Default for ListenerOptions {
+    fn default() -> Self {
+        Self {
+            reuse_port: false,
+            graceful_shutdown_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+struct ActiveConnGuard {
+    counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl ActiveConnGuard {
+    fn new(counter: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter, notify }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+fn bind_gateway_listener(listen_addr: SocketAddr, reuse_port: bool) -> Result<TcpListener> {
+    if !reuse_port {
+        let std_listener = std::net::TcpListener::bind(listen_addr)?;
+        std_listener.set_nonblocking(true)?;
+        return Ok(TcpListener::from_std(std_listener)?);
+    }
+    let socket = match listen_addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    socket.set_reuseport(true)?;
+    socket.bind(listen_addr)?;
+    Ok(socket.listen(1024)?)
+}
+
 pub struct RunningGateway {
     pub addr: SocketAddr,
     pub state: Arc<GatewayState>,
@@ -297,17 +354,29 @@ impl RunningGateway {
 
 /// Spawn the resident loopback-only HTTP/1.1 gateway (with HTTP or HTTPS upstream).
 pub async fn spawn_gateway(state: Arc<GatewayState>) -> Result<RunningGateway> {
+    spawn_gateway_with_options(state, ListenerOptions::default()).await
+}
+
+/// Spawn the resident loopback-only HTTP/1.1 gateway with explicit listener & graceful-drain options.
+pub async fn spawn_gateway_with_options(
+    state: Arc<GatewayState>,
+    opts: ListenerOptions,
+) -> Result<RunningGateway> {
     if !state.config.listen_addr.ip().is_loopback() {
         return Err(anyhow!(
             "refusing non-loopback bind address {}",
             state.config.listen_addr
         ));
     }
-    let listener = TcpListener::bind(state.config.listen_addr).await?;
+    let listener = bind_gateway_listener(state.config.listen_addr, opts.reuse_port)?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let (conn_drain_tx, conn_drain_rx) = watch::channel(false);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let drain_notify = Arc::new(Notify::new());
 
     let state_clone = state.clone();
+    let drain_timeout = opts.graceful_shutdown_timeout;
     let handle = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -320,11 +389,37 @@ pub async fn spawn_gateway(state: Arc<GatewayState>) -> Result<RunningGateway> {
                     };
                     let io = TokioIo::new(stream);
                     let st = state_clone.clone();
+                    let mut drain_rx = conn_drain_rx.clone();
+                    let guard = ActiveConnGuard::new(active_conns.clone(), drain_notify.clone());
                     tokio::spawn(async move {
+                        let _guard = guard;
                         let svc = service_fn(move |req| handle_request(st.clone(), req));
-                        let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                        let conn = server_http1::Builder::new().serve_connection(io, svc);
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = conn.as_mut() => {}
+                            _ = drain_rx.changed() => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = conn.await;
+                            }
+                        }
                     });
                 }
+            }
+        }
+        // Stop accepting immediately so a co-resident SO_REUSEPORT instance takes 100% of new traffic.
+        drop(listener);
+        let _ = conn_drain_tx.send(true);
+
+        // Drain all in-flight HTTP requests cleanly up to `drain_timeout`.
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        while active_conns.load(Ordering::Acquire) > 0 {
+            let notified = drain_notify.notified();
+            if active_conns.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
             }
         }
     });

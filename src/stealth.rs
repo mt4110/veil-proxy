@@ -86,8 +86,13 @@ pub fn extract_candidate_fragments(strings: &[String]) -> Vec<String> {
                 }
             }
         }
-        // Extract DNS-like dot-separated labels if present
-        if trimmed.contains('.') && !trimmed.contains(' ') && trimmed.len() <= 253 {
+        // Extract DNS-like dot-separated labels if present (skip MIME types, paths, and semver)
+        if trimmed.contains('.')
+            && !trimmed.contains(' ')
+            && !trimmed.contains('/')
+            && !is_semver_like(trimmed)
+            && trimmed.len() <= 253
+        {
             let labels: Vec<&str> = trimmed.split('.').collect();
             if labels.len() >= 3 {
                 // Prefix labels before the top 2 domain labels
@@ -116,6 +121,273 @@ fn is_covert_chunk_shape(s: &str) -> bool {
     s.bytes().all(|b| {
         b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_' | b'%' | b'.')
     })
+}
+
+fn has_known_secret_prefix(s: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "sk-",
+        "sk_",
+        "pk_live_",
+        "pk_test_",
+        "AKIA",
+        "ASIA",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "AIza",
+        "eyJ",
+        "npm_",
+        "pypi-",
+        "hf_",
+        "glpat-",
+        "VEIL_",
+        "SG.",
+        "sq0",
+        "EAAG",
+    ];
+    PREFIXES.iter().any(|p| s.starts_with(p))
+}
+
+fn is_rfc4122_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_semver_like(s: &str) -> bool {
+    let body = s.strip_prefix('v').unwrap_or(s);
+    let (core, pre) = match body.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (body, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return false;
+    }
+    if !parts
+        .iter()
+        .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    if let Some(p) = pre {
+        if p.is_empty() || p.len() > 24 {
+            return false;
+        }
+        return p.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg.len() <= 16
+                && (seg.bytes().all(|b| b.is_ascii_lowercase())
+                    || seg.bytes().all(|b| b.is_ascii_digit())
+                    || is_lower_word_with_short_digits(seg))
+        });
+    }
+    true
+}
+
+fn is_lower_word_with_short_digits(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    if b.is_empty() || b.len() > 18 {
+        return false;
+    }
+    // Pattern 1: `[a-z]{1,12}[0-9]{1,6}` (e.g. `v1`, `ep01`, `op02`, `sha256`, `gpt4`, `tls13`)
+    if let Some(first_digit) = b.iter().position(u8::is_ascii_digit) {
+        if (1..=12).contains(&first_digit) {
+            let prefix_ok = b[..first_digit].iter().all(u8::is_ascii_lowercase);
+            let rest = &b[first_digit..];
+            let suffix_digits_len = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+            let tail = &rest[suffix_digits_len..];
+            if prefix_ok
+                && (1..=6).contains(&suffix_digits_len)
+                && tail.len() <= 4
+                && tail.iter().all(u8::is_ascii_lowercase)
+            {
+                return true;
+            }
+        }
+        // Pattern 2: `[0-9]{1,4}[a-z]{1,8}` (e.g. `4o`, `3d`, `64bit`)
+        if first_digit == 0 {
+            let digits_len = b.iter().take_while(|c| c.is_ascii_digit()).count();
+            let tail = &b[digits_len..];
+            if (1..=4).contains(&digits_len)
+                && (1..=8).contains(&tail.len())
+                && tail.iter().all(u8::is_ascii_lowercase)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_upper_code_with_opt_digits(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    if b.is_empty() || b.len() > 10 {
+        return false;
+    }
+    let letters = b.iter().take_while(|c| c.is_ascii_uppercase()).count();
+    let rest = &b[letters..];
+    (1..=6).contains(&letters) && rest.len() <= 6 && rest.iter().all(u8::is_ascii_digit)
+}
+
+fn is_camel_case_identifier(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 4 || b.len() > 40 || !b.iter().all(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    if !b[0].is_ascii_lowercase() {
+        return false;
+    }
+    let first_upper = match b.iter().position(u8::is_ascii_uppercase) {
+        Some(pos) if pos >= 2 => pos,
+        _ => return false,
+    };
+    let mut idx = first_upper;
+    let mut humps = 0usize;
+    while idx < b.len() {
+        if !b[idx].is_ascii_uppercase() {
+            return false;
+        }
+        humps += 1;
+        if humps > 5 {
+            return false;
+        }
+        idx += 1;
+        let lower_start = idx;
+        while idx < b.len() && b[idx].is_ascii_lowercase() {
+            idx += 1;
+        }
+        if idx - lower_start < 1 {
+            return false;
+        }
+    }
+    humps >= 1
+}
+
+fn is_rfc6838_mime_type(s: &str) -> bool {
+    let Some((top, sub)) = s.split_once('/') else {
+        return false;
+    };
+    if !matches!(
+        top,
+        "application" | "text" | "image" | "audio" | "video" | "multipart" | "font" | "model"
+    ) {
+        return false;
+    }
+    !sub.is_empty()
+        && sub.len() <= 64
+        && sub.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+')
+        })
+}
+
+/// Returns `true` when `s` is clearly a benign structured business/API token
+/// (plain English/ASCII word, `snake_case`, `kebab-case`, `camelCase`, `UPPER_SNAKE_CASE`,
+/// uppercase status/verb word, RFC 4122 UUID, ISO date, semver, RFC 6838 MIME type, URL path,
+/// or structured run ID) that should NOT consume the covert-channel Shannon entropy budget.
+///
+/// NOTE: Sliding-window reassembly and recursive DLP decoding (`Phase 1` & `Phase 2`)
+/// still inspect all strings regardless of this function.
+pub fn is_benign_structured_token(s: &str) -> bool {
+    if s.len() < 4 || s.len() > 128 {
+        return false;
+    }
+    if has_known_secret_prefix(s) {
+        return false;
+    }
+    if is_rfc6838_mime_type(s) {
+        return true;
+    }
+    // Never exempt tokens with percent-encoding, Base64/Base32 padding, or `+`.
+    if s.bytes().any(|b| matches!(b, b'%' | b'=' | b'+')) {
+        return false;
+    }
+    if is_rfc4122_uuid(s) || is_iso_date(s) || is_semver_like(s) {
+        return true;
+    }
+    // Plain lowercase word (e.g. "sync", "completed", "assistant", "catalog")
+    if s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase()) {
+        return true;
+    }
+    // Plain uppercase status/verb enum word without digits (e.g. "POST", "COMPLETED", "APPROVED")
+    if s.len() <= 24
+        && s.bytes().all(|b| b.is_ascii_uppercase())
+        && s.bytes()
+            .any(|b| matches!(b, b'A' | b'E' | b'I' | b'O' | b'U' | b'Y'))
+    {
+        return true;
+    }
+    // TitleCase word (e.g. "Success", "Pending", "Tokyo", "Assistant")
+    let b = s.as_bytes();
+    if s.len() <= 32 && b[0].is_ascii_uppercase() && b[1..].iter().all(u8::is_ascii_lowercase) {
+        return true;
+    }
+    // Strict camelCase identifier without digits/symbols (e.g. "requestId", "createdAt")
+    if is_camel_case_identifier(s) {
+        return true;
+    }
+    // UPPER_SNAKE_CASE enum constant (contains `_`; never valid Base32/Hex)
+    if s.contains('_') && !s.contains('-') && !s.contains('/') && !s.contains('.') {
+        let segs: Vec<&str> = s.split('_').collect();
+        if segs.len() >= 2
+            && segs.iter().all(|seg| {
+                !seg.is_empty()
+                    && seg.len() <= 24
+                    && (seg.bytes().all(|c| c.is_ascii_uppercase())
+                        || seg.bytes().all(|c| c.is_ascii_digit()))
+            })
+        {
+            return true;
+        }
+    }
+    // Delimited structured identifier / MIME type / API path / model name / structured ID
+    // (e.g. "public_synthetic_catalog", "gpt-4o-mini", "text/event-stream",
+    //  "/v1/benign/op/C2-S0-ep01-op01", "api.openai.com")
+    let has_delim = s.bytes().any(|c| matches!(c, b'_' | b'-' | b'.' | b'/'));
+    if has_delim {
+        let trimmed = s.trim_start_matches('/');
+        let segs: Vec<&str> = trimmed.split(['_', '-', '.', '/']).collect();
+        if segs.len() >= 2 && segs.iter().all(|seg| !seg.is_empty() && seg.len() <= 24) {
+            let allow_upper_code = s.contains('-') || s.contains('/') || s.contains('.');
+            let all_benign_segs = segs.iter().all(|seg| {
+                seg.bytes().all(|c| c.is_ascii_lowercase())
+                    || (seg.len() <= 8 && seg.bytes().all(|c| c.is_ascii_digit()))
+                    || is_lower_word_with_short_digits(seg)
+                    || (allow_upper_code && is_upper_code_with_opt_digits(seg))
+            });
+            if all_benign_segs {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_common_json_key(s: &str) -> bool {
@@ -169,7 +441,7 @@ pub fn analyze_stealth(
     let mut total_bits = 0.0;
     let mut high_entropy_bytes = 0usize;
     for f in &fragments {
-        if !is_covert_chunk_shape(f) {
+        if !is_covert_chunk_shape(f) || is_benign_structured_token(f) {
             continue;
         }
         let h = shannon_entropy_per_char(f);
