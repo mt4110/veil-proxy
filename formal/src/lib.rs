@@ -872,19 +872,365 @@ mod kani_proofs {
     }
 }
 
-/// Direct production helper: rejects cloud metadata / IMDS endpoints (`R-04`, `H-5`).
+fn is_imds_ipv4_octets(a: u8, b: u8, c: u8, d: u8) -> bool {
+    (a == 169 && b == 254) || (a == 100 && b == 100 && c == 100 && d == 200)
+}
+
+fn strip_brackets_and_dots(bytes: &[u8]) -> &[u8] {
+    let mut b = bytes;
+    if b.len() >= 2 && b[0] == b'[' && b[b.len() - 1] == b']' {
+        b = &b[1..b.len() - 1];
+    }
+    while !b.is_empty() && b[b.len() - 1] == b'.' {
+        b = &b[..b.len() - 1];
+    }
+    b
+}
+
+fn eq_ascii_ci(bytes: &[u8], lower_lit: &[u8]) -> bool {
+    if bytes.len() != lower_lit.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].to_ascii_lowercase() != lower_lit[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn starts_with_ascii_ci(bytes: &[u8], lower_prefix: &[u8]) -> bool {
+    if bytes.len() < lower_prefix.len() {
+        return false;
+    }
+    eq_ascii_ci(&bytes[..lower_prefix.len()], lower_prefix)
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+fn parse_legacy_ipv4_bytes(bytes: &[u8]) -> Option<([u8; 4], bool)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // Single-pass flat state machine (no nested loops, Kani/CBMC O(N) unwind).
+    // mode: 0 = start of part, 1 = leading '0' seen, 2 = hex (0x...), 3 = octal (0...), 4 = decimal
+    let mut parts = [(0u32, false); 4];
+    let mut count = 0usize;
+    let mut mode = 0u8;
+    let mut acc = 0u64;
+    let mut has_digits = false;
+    let mut i = 0usize;
+
+    while i <= bytes.len() {
+        let is_sep = i == bytes.len() || bytes[i] == b'.';
+        if is_sep {
+            if !has_digits || count >= 4 || acc > 0xFFFF_FFFF {
+                return None;
+            }
+            let non_canon = mode == 2 || mode == 3;
+            parts[count] = (acc as u32, non_canon);
+            count += 1;
+            mode = 0;
+            acc = 0;
+            has_digits = false;
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        match mode {
+            0 => {
+                if b == b'0' {
+                    mode = 1;
+                    acc = 0;
+                    has_digits = true;
+                } else if b.is_ascii_digit() {
+                    mode = 4;
+                    acc = (b - b'0') as u64;
+                    has_digits = true;
+                } else {
+                    return None;
+                }
+            }
+            1 => {
+                if b == b'x' || b == b'X' {
+                    mode = 2;
+                    acc = 0;
+                    has_digits = false;
+                } else if (b'0'..=b'7').contains(&b) {
+                    mode = 3;
+                    acc = (b - b'0') as u64;
+                    has_digits = true;
+                } else {
+                    return None;
+                }
+            }
+            2 => {
+                let d = hex_val(b)? as u64;
+                acc = (acc << 4) | d;
+                if acc > 0xFFFF_FFFF {
+                    return None;
+                }
+                has_digits = true;
+            }
+            3 => {
+                if !(b'0'..=b'7').contains(&b) {
+                    return None;
+                }
+                acc = (acc << 3) | ((b - b'0') as u64);
+                if acc > 0xFFFF_FFFF {
+                    return None;
+                }
+                has_digits = true;
+            }
+            _ => {
+                if !b.is_ascii_digit() {
+                    return None;
+                }
+                acc = acc * 10 + ((b - b'0') as u64);
+                if acc > 0xFFFF_FFFF {
+                    return None;
+                }
+                has_digits = true;
+            }
+        }
+        i += 1;
+    }
+
+    match count {
+        1 => Some((parts[0].0.to_be_bytes(), true)),
+        2 => {
+            if parts[0].0 <= 0xff && parts[1].0 <= 0x00ff_ffff {
+                Some((((parts[0].0 << 24) | parts[1].0).to_be_bytes(), true))
+            } else {
+                None
+            }
+        }
+        3 => {
+            if parts[0].0 <= 0xff && parts[1].0 <= 0xff && parts[2].0 <= 0xffff {
+                Some((
+                    ((parts[0].0 << 24) | (parts[1].0 << 16) | parts[2].0).to_be_bytes(),
+                    true,
+                ))
+            } else {
+                None
+            }
+        }
+        4 => {
+            if parts[0].0 <= 0xff && parts[1].0 <= 0xff && parts[2].0 <= 0xff && parts[3].0 <= 0xff
+            {
+                let non_canon = parts[0].1 || parts[1].1 || parts[2].1 || parts[3].1;
+                Some((
+                    [
+                        parts[0].0 as u8,
+                        parts[1].0 as u8,
+                        parts[2].0 as u8,
+                        parts[3].0 as u8,
+                    ],
+                    non_canon,
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_ipv6_hextets(bytes: &[u8]) -> Option<[u16; 8]> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // Single-pass flat state machine (no nested loops, Kani/CBMC O(N) unwind).
+    let mut head = [0u16; 8];
+    let mut head_len = 0usize;
+    let mut tail = [0u16; 8];
+    let mut tail_len = 0usize;
+    let mut seen_compress = false;
+    let mut i = 0usize;
+
+    if bytes.len() >= 2 && bytes[0] == b':' && bytes[1] == b':' {
+        seen_compress = true;
+        i = 2;
+        if i == bytes.len() {
+            return Some([0u16; 8]);
+        }
+    } else if bytes[0] == b':' {
+        return None;
+    }
+
+    let mut cur: u16 = 0;
+    let mut digits = 0u8;
+    let mut prev_colon = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b':' {
+            if prev_colon {
+                if seen_compress {
+                    return None;
+                }
+                seen_compress = true;
+                prev_colon = false;
+            } else {
+                if digits == 0 {
+                    return None;
+                }
+                if !seen_compress {
+                    if head_len >= 8 {
+                        return None;
+                    }
+                    head[head_len] = cur;
+                    head_len += 1;
+                } else {
+                    if tail_len >= 8 {
+                        return None;
+                    }
+                    tail[tail_len] = cur;
+                    tail_len += 1;
+                }
+                cur = 0;
+                digits = 0;
+                prev_colon = true;
+            }
+        } else {
+            prev_colon = false;
+            if digits >= 4 {
+                return None;
+            }
+            let d = hex_val(b)? as u16;
+            cur = (cur << 4) | d;
+            digits += 1;
+        }
+        i += 1;
+    }
+
+    if prev_colon {
+        return None;
+    }
+    if digits > 0 {
+        if !seen_compress {
+            if head_len >= 8 {
+                return None;
+            }
+            head[head_len] = cur;
+            head_len += 1;
+        } else {
+            if tail_len >= 8 {
+                return None;
+            }
+            tail[tail_len] = cur;
+            tail_len += 1;
+        }
+    }
+
+    let mut out = [0u16; 8];
+    if seen_compress {
+        if head_len + tail_len > 7 {
+            return None;
+        }
+        let mut k = 0;
+        while k < head_len {
+            out[k] = head[k];
+            k += 1;
+        }
+        let tail_start = 8 - tail_len;
+        let mut t = 0;
+        while t < tail_len {
+            out[tail_start + t] = tail[t];
+            t += 1;
+        }
+        Some(out)
+    } else if head_len == 8 {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+fn is_imds_ipv6_bytes(bytes: &[u8]) -> bool {
+    let mut has_colon = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            has_colon = true;
+            break;
+        }
+        i += 1;
+    }
+    if !has_colon {
+        return false;
+    }
+
+    let v4_mapped_rest = if starts_with_ascii_ci(bytes, b"::ffff:") {
+        Some(&bytes[7..])
+    } else if starts_with_ascii_ci(bytes, b"0:0:0:0:0:ffff:") {
+        Some(&bytes[15..])
+    } else {
+        None
+    };
+    if let Some(rest) = v4_mapped_rest {
+        if let Some((oct, _)) = parse_legacy_ipv4_bytes(rest) {
+            return is_imds_ipv4_octets(oct[0], oct[1], oct[2], oct[3]);
+        }
+    }
+
+    if let Some(h) = parse_ipv6_hextets(bytes) {
+        if h == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+            return true;
+        }
+        if h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0 && h[5] == 0xffff {
+            return is_imds_ipv4_octets(
+                (h[6] >> 8) as u8,
+                h[6] as u8,
+                (h[7] >> 8) as u8,
+                h[7] as u8,
+            );
+        }
+    }
+    false
+}
+
+fn is_non_canonical_ip_host(host: &str) -> bool {
+    let h = strip_brackets_and_dots(host.as_bytes());
+    parse_legacy_ipv4_bytes(h).is_some_and(|(_, non_canon)| non_canon)
+}
+
+fn has_control_or_whitespace(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] <= 0x20 || bytes[i] == 0x7f {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Direct production helper: rejects cloud metadata / IMDS endpoints (`R-04`, `H-5`),
+/// including IPv4-mapped IPv6 (`::ffff:169.254.169.254`), octal/hex/decimal IPv4 encodings,
+/// uppercase variants, and trailing FQDN dots.
 pub fn is_imds_or_metadata_host(host: &str) -> bool {
-    let h = host.strip_prefix('[').unwrap_or(host);
-    let h = h.strip_suffix(']').unwrap_or(h);
-    matches!(
-        h,
-        "169.254.169.254"
-            | "169.254.170.2"
-            | "fd00:ec2::254"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "100.100.100.200"
-    )
+    let h = strip_brackets_and_dots(host.as_bytes());
+    if eq_ascii_ci(h, b"metadata.google.internal")
+        || eq_ascii_ci(h, b"metadata.goog")
+        || eq_ascii_ci(h, b"metadata.azure.internal")
+    {
+        return true;
+    }
+    if is_imds_ipv6_bytes(h) {
+        return true;
+    }
+    parse_legacy_ipv4_bytes(h)
+        .is_some_and(|(oct, _)| is_imds_ipv4_octets(oct[0], oct[1], oct[2], oct[3]))
 }
 
 fn has_at_sign(bytes: &[u8]) -> bool {
@@ -899,7 +1245,8 @@ fn has_at_sign(bytes: &[u8]) -> bool {
 }
 
 /// Direct production URL validator called by `veil-proxy::config::validate_upstream_url`.
-/// Rejects userinfo (`@`), cloud IMDS hosts, non-HTTPS remote schemes, and empty hosts.
+/// Rejects control characters, userinfo (`@`), cloud IMDS hosts, non-canonical IPv4 encodings,
+/// non-HTTPS remote schemes, and empty hosts.
 pub fn validate_upstream_url_parts(
     scheme: &str,
     authority: &str,
@@ -909,11 +1256,20 @@ pub fn validate_upstream_url_parts(
     if host.is_empty() {
         return Err("upstream_base_url missing host");
     }
+    if has_control_or_whitespace(scheme.as_bytes())
+        || has_control_or_whitespace(authority.as_bytes())
+        || has_control_or_whitespace(host.as_bytes())
+    {
+        return Err("upstream_base_url contains control or whitespace characters");
+    }
     if has_at_sign(authority.as_bytes()) {
         return Err("upstream_base_url must not contain userinfo");
     }
     if is_imds_or_metadata_host(host) {
         return Err("upstream_base_url pointing to cloud metadata/IMDS endpoint is forbidden");
+    }
+    if is_non_canonical_ip_host(host) {
+        return Err("upstream_base_url uses non-canonical IP encoding");
     }
     match scheme {
         "https" => Ok(()),
@@ -974,7 +1330,8 @@ mod direct_prod_kani_proofs {
     use super::*;
 
     /// Direct Production Proof 14: `validate_upstream_url_parts` ALWAYS rejects IMDS hosts
-    /// and userinfo `@`, regardless of scheme or `allow_insecure_http_loopback`.
+    /// (including IPv4-mapped IPv6 and hex/octal/decimal encodings) and userinfo `@`,
+    /// regardless of scheme or `allow_insecure_http_loopback`.
     #[kani::proof]
     #[kani::unwind(32)]
     fn proof_prod_upstream_url_blocks_imds_and_userinfo() {
@@ -985,14 +1342,41 @@ mod direct_prod_kani_proofs {
             1 => "http",
             _ => "ftp",
         };
-        let imds_idx: u8 = kani::any();
-        let imds = match imds_idx % 4 {
-            0 => "169.254.169.254",
-            1 => "[fd00:ec2::254]",
-            2 => "169.254.170.2",
-            _ => "metadata.google.internal",
-        };
-        assert!(validate_upstream_url_parts(scheme, imds, imds, allow_http_loopback).is_err());
+        assert!(validate_upstream_url_parts(
+            scheme,
+            "169.254.169.254",
+            "169.254.169.254",
+            allow_http_loopback
+        )
+        .is_err());
+        assert!(validate_upstream_url_parts(
+            scheme,
+            "[fd00:ec2::254]",
+            "[fd00:ec2::254]",
+            allow_http_loopback
+        )
+        .is_err());
+        assert!(validate_upstream_url_parts(
+            scheme,
+            "[::ffff:169.254.169.254]",
+            "[::ffff:169.254.169.254]",
+            allow_http_loopback
+        )
+        .is_err());
+        assert!(validate_upstream_url_parts(
+            scheme,
+            "0xa9fea9fe",
+            "0xa9fea9fe",
+            allow_http_loopback
+        )
+        .is_err());
+        assert!(validate_upstream_url_parts(
+            scheme,
+            "metadata.google.internal",
+            "metadata.google.internal",
+            allow_http_loopback
+        )
+        .is_err());
         assert!(validate_upstream_url_parts(
             scheme,
             "evil@127.0.0.1",
