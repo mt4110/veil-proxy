@@ -872,53 +872,118 @@ mod kani_proofs {
     }
 }
 
-fn is_imds_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    ip.is_link_local() || ip == std::net::Ipv4Addr::new(100, 100, 100, 200)
+fn is_imds_ipv4_octets(a: u8, b: u8, c: u8, d: u8) -> bool {
+    (a == 169 && b == 254) || (a == 100 && b == 100 && c == 100 && d == 200)
 }
 
-fn parse_legacy_ipv4_part(part: &str) -> Option<(u32, bool)> {
+fn strip_brackets_and_dots(bytes: &[u8]) -> &[u8] {
+    let mut b = bytes;
+    if b.len() >= 2 && b[0] == b'[' && b[b.len() - 1] == b']' {
+        b = &b[1..b.len() - 1];
+    }
+    while !b.is_empty() && b[b.len() - 1] == b'.' {
+        b = &b[..b.len() - 1];
+    }
+    b
+}
+
+fn eq_ascii_ci(bytes: &[u8], lower_lit: &[u8]) -> bool {
+    if bytes.len() != lower_lit.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].to_ascii_lowercase() != lower_lit[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn starts_with_ascii_ci(bytes: &[u8], lower_prefix: &[u8]) -> bool {
+    if bytes.len() < lower_prefix.len() {
+        return false;
+    }
+    eq_ascii_ci(&bytes[..lower_prefix.len()], lower_prefix)
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+fn parse_legacy_ipv4_part_bytes(part: &[u8]) -> Option<(u32, bool)> {
     if part.is_empty() {
         return None;
     }
-    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if part.len() >= 2 && part[0] == b'0' && (part[1] == b'x' || part[1] == b'X') {
+        if part.len() == 2 {
             return None;
         }
-        return u32::from_str_radix(hex, 16).ok().map(|v| (v, true));
+        let mut acc: u32 = 0;
+        let mut i = 2;
+        while i < part.len() {
+            let d = hex_val(part[i])?;
+            acc = acc.checked_mul(16)?.checked_add(d)?;
+            i += 1;
+        }
+        return Some((acc, true));
     }
-    if part.len() > 1 && part.starts_with('0') {
-        if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+    if part.len() > 1 && part[0] == b'0' {
+        let mut acc: u32 = 0;
+        let mut i = 0;
+        while i < part.len() {
+            let b = part[i];
+            if !(b'0'..=b'7').contains(&b) {
+                return None;
+            }
+            acc = acc.checked_mul(8)?.checked_add((b - b'0') as u32)?;
+            i += 1;
+        }
+        return Some((acc, true));
+    }
+    let mut acc: u32 = 0;
+    let mut i = 0;
+    while i < part.len() {
+        let b = part[i];
+        if !b.is_ascii_digit() {
             return None;
         }
-        return u32::from_str_radix(part, 8).ok().map(|v| (v, true));
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        i += 1;
     }
-    if !part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    part.parse::<u32>().ok().map(|v| (v, false))
+    Some((acc, false))
 }
 
-fn parse_legacy_ipv4(host: &str) -> Option<(std::net::Ipv4Addr, bool)> {
-    if host.is_empty() {
+fn parse_legacy_ipv4_bytes(bytes: &[u8]) -> Option<([u8; 4], bool)> {
+    if bytes.is_empty() {
         return None;
     }
     let mut parts = [(0u32, false); 4];
     let mut count = 0usize;
-    for seg in host.split('.') {
-        if count >= 4 {
-            return None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'.' {
+            if count >= 4 {
+                return None;
+            }
+            parts[count] = parse_legacy_ipv4_part_bytes(&bytes[start..i])?;
+            count += 1;
+            start = i + 1;
         }
-        parts[count] = parse_legacy_ipv4_part(seg)?;
-        count += 1;
+        i += 1;
     }
     match count {
-        1 => Some((std::net::Ipv4Addr::from(parts[0].0), true)),
+        1 => Some((parts[0].0.to_be_bytes(), true)),
         2 => {
             if parts[0].0 <= 0xff && parts[1].0 <= 0x00ff_ffff {
-                Some((
-                    std::net::Ipv4Addr::from((parts[0].0 << 24) | parts[1].0),
-                    true,
-                ))
+                Some((((parts[0].0 << 24) | parts[1].0).to_be_bytes(), true))
             } else {
                 None
             }
@@ -926,7 +991,7 @@ fn parse_legacy_ipv4(host: &str) -> Option<(std::net::Ipv4Addr, bool)> {
         3 => {
             if parts[0].0 <= 0xff && parts[1].0 <= 0xff && parts[2].0 <= 0xffff {
                 Some((
-                    std::net::Ipv4Addr::from((parts[0].0 << 24) | (parts[1].0 << 16) | parts[2].0),
+                    ((parts[0].0 << 24) | (parts[1].0 << 16) | parts[2].0).to_be_bytes(),
                     true,
                 ))
             } else {
@@ -938,12 +1003,12 @@ fn parse_legacy_ipv4(host: &str) -> Option<(std::net::Ipv4Addr, bool)> {
             {
                 let non_canon = parts[0].1 || parts[1].1 || parts[2].1 || parts[3].1;
                 Some((
-                    std::net::Ipv4Addr::new(
+                    [
                         parts[0].0 as u8,
                         parts[1].0 as u8,
                         parts[2].0 as u8,
                         parts[3].0 as u8,
-                    ),
+                    ],
                     non_canon,
                 ))
             } else {
@@ -954,10 +1019,139 @@ fn parse_legacy_ipv4(host: &str) -> Option<(std::net::Ipv4Addr, bool)> {
     }
 }
 
+fn parse_u16_hex(seg: &[u8]) -> Option<u16> {
+    if seg.is_empty() || seg.len() > 4 {
+        return None;
+    }
+    let mut acc: u16 = 0;
+    let mut i = 0;
+    while i < seg.len() {
+        let d = hex_val(seg[i])? as u16;
+        acc = (acc << 4) | d;
+        i += 1;
+    }
+    Some(acc)
+}
+
+fn parse_ipv6_hextets(bytes: &[u8]) -> Option<[u16; 8]> {
+    let mut head = [0u16; 8];
+    let mut head_len = 0usize;
+    let mut tail = [0u16; 8];
+    let mut tail_len = 0usize;
+    let mut seen_compress = false;
+    let mut i = 0usize;
+
+    if bytes.len() >= 2 && bytes[0] == b':' && bytes[1] == b':' {
+        seen_compress = true;
+        i = 2;
+        if i == bytes.len() {
+            return Some([0u16; 8]);
+        }
+    }
+
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b':' {
+            i += 1;
+        }
+        let val = parse_u16_hex(&bytes[start..i])?;
+        if !seen_compress {
+            if head_len >= 8 {
+                return None;
+            }
+            head[head_len] = val;
+            head_len += 1;
+        } else {
+            if tail_len >= 8 {
+                return None;
+            }
+            tail[tail_len] = val;
+            tail_len += 1;
+        }
+        if i < bytes.len() {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b':' {
+                if seen_compress {
+                    return None;
+                }
+                seen_compress = true;
+                i += 1;
+            } else if i == bytes.len() {
+                return None;
+            }
+        }
+    }
+
+    let mut out = [0u16; 8];
+    if seen_compress {
+        if head_len + tail_len > 7 {
+            return None;
+        }
+        let mut k = 0;
+        while k < head_len {
+            out[k] = head[k];
+            k += 1;
+        }
+        let tail_start = 8 - tail_len;
+        let mut t = 0;
+        while t < tail_len {
+            out[tail_start + t] = tail[t];
+            t += 1;
+        }
+        Some(out)
+    } else if head_len == 8 {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+fn is_imds_ipv6_bytes(bytes: &[u8]) -> bool {
+    let mut has_colon = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            has_colon = true;
+            break;
+        }
+        i += 1;
+    }
+    if !has_colon {
+        return false;
+    }
+
+    let v4_mapped_rest = if starts_with_ascii_ci(bytes, b"::ffff:") {
+        Some(&bytes[7..])
+    } else if starts_with_ascii_ci(bytes, b"0:0:0:0:0:ffff:") {
+        Some(&bytes[15..])
+    } else {
+        None
+    };
+    if let Some(rest) = v4_mapped_rest {
+        if let Some((oct, _)) = parse_legacy_ipv4_bytes(rest) {
+            return is_imds_ipv4_octets(oct[0], oct[1], oct[2], oct[3]);
+        }
+    }
+
+    if let Some(h) = parse_ipv6_hextets(bytes) {
+        if h == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+            return true;
+        }
+        if h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0 && h[5] == 0xffff {
+            return is_imds_ipv4_octets(
+                (h[6] >> 8) as u8,
+                h[6] as u8,
+                (h[7] >> 8) as u8,
+                h[7] as u8,
+            );
+        }
+    }
+    false
+}
+
 fn is_non_canonical_ip_host(host: &str) -> bool {
-    let h = host.strip_prefix('[').unwrap_or(host);
-    let h = h.strip_suffix(']').unwrap_or(h).trim_end_matches('.');
-    parse_legacy_ipv4(h).is_some_and(|(_, non_canon)| non_canon)
+    let h = strip_brackets_and_dots(host.as_bytes());
+    parse_legacy_ipv4_bytes(h).is_some_and(|(_, non_canon)| non_canon)
 }
 
 fn has_control_or_whitespace(bytes: &[u8]) -> bool {
@@ -975,24 +1169,18 @@ fn has_control_or_whitespace(bytes: &[u8]) -> bool {
 /// including IPv4-mapped IPv6 (`::ffff:169.254.169.254`), octal/hex/decimal IPv4 encodings,
 /// uppercase variants, and trailing FQDN dots.
 pub fn is_imds_or_metadata_host(host: &str) -> bool {
-    let h = host.strip_prefix('[').unwrap_or(host);
-    let h = h.strip_suffix(']').unwrap_or(h).trim_end_matches('.');
-    if h.eq_ignore_ascii_case("metadata.google.internal")
-        || h.eq_ignore_ascii_case("metadata.goog")
-        || h.eq_ignore_ascii_case("metadata.azure.internal")
+    let h = strip_brackets_and_dots(host.as_bytes());
+    if eq_ascii_ci(h, b"metadata.google.internal")
+        || eq_ascii_ci(h, b"metadata.goog")
+        || eq_ascii_ci(h, b"metadata.azure.internal")
     {
         return true;
     }
-    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => is_imds_ipv4(v4),
-            std::net::IpAddr::V6(v6) => {
-                v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-                    || v6.to_ipv4_mapped().is_some_and(is_imds_ipv4)
-            }
-        };
+    if is_imds_ipv6_bytes(h) {
+        return true;
     }
-    parse_legacy_ipv4(h).is_some_and(|(v4, _)| is_imds_ipv4(v4))
+    parse_legacy_ipv4_bytes(h)
+        .is_some_and(|(oct, _)| is_imds_ipv4_octets(oct[0], oct[1], oct[2], oct[3]))
 }
 
 fn has_at_sign(bytes: &[u8]) -> bool {
