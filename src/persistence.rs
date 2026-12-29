@@ -18,9 +18,13 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+pub use veil_formal_model::MAX_WAL_BYTES;
+use veil_formal_model::{
+    wal_classify_corrupt_line, wal_next_seq, wal_step_persistent_lock, wal_wal_size_allowed,
+    WalCorruptLineDisposition, WalPersistentViolation,
+};
 
 const WAL_CHAIN_DOMAIN: &[u8] = b"veil-proxy-wal-v1\0";
-pub const MAX_WAL_BYTES: u64 = 64 * 1024 * 1024;
 static WAL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,17 +334,18 @@ fn read_wal_bytes_no_follow_bounded(wal_path: &Path, max_bytes: u64) -> Result<O
             wal_path.display()
         ));
     }
-    if fmeta.len() > max_bytes {
+    if !wal_wal_size_allowed(fmeta.len()) || fmeta.len() > max_bytes {
         return Err(anyhow!(
             "WAL file {} exceeds {max_bytes} byte limit",
             wal_path.display()
         ));
     }
-    let mut raw = Vec::with_capacity(fmeta.len().min(max_bytes) as usize);
-    file.take(max_bytes.saturating_add(1))
+    let effective_max = max_bytes.min(MAX_WAL_BYTES);
+    let mut raw = Vec::with_capacity(fmeta.len().min(effective_max) as usize);
+    file.take(effective_max.saturating_add(1))
         .read_to_end(&mut raw)
         .with_context(|| format!("read WAL {}", wal_path.display()))?;
-    if raw.len() as u64 > max_bytes {
+    if !wal_wal_size_allowed(raw.len() as u64) || raw.len() as u64 > max_bytes {
         return Err(anyhow!(
             "WAL file {} exceeds {max_bytes} byte limit",
             wal_path.display()
@@ -524,10 +529,15 @@ impl PersistentStateStore {
                 let entry = match parsed {
                     Ok(e) => e,
                     Err(err) => {
+                        let is_sole_compaction_snapshot =
+                            entries_since_compact == 0 && is_last_non_empty;
                         if allow_tail_recovery
-                            && is_last_non_empty
-                            && !raw_line.has_newline
-                            && seq > 0
+                            && wal_classify_corrupt_line(
+                                is_last_non_empty,
+                                raw_line.has_newline,
+                                seq,
+                                is_sole_compaction_snapshot,
+                            ) == WalCorruptLineDisposition::RecoverTornTail
                         {
                             let dropped = &raw[raw_line.start_offset..];
                             tail_corrupted = true;
@@ -543,9 +553,8 @@ impl PersistentStateStore {
                 let is_initial_snapshot = entries_since_compact == 0
                     && matches!(entry.op, WalOp::CompactionSnapshot { .. });
                 if !is_initial_snapshot {
-                    let expected_seq = seq
-                        .checked_add(1)
-                        .ok_or_else(|| anyhow!("WAL sequence overflow"))?;
+                    let expected_seq =
+                        wal_next_seq(seq).ok_or_else(|| anyhow!("WAL sequence overflow"))?;
                     if entry.seq != expected_seq {
                         return Err(anyhow!(
                             "WAL sequence gap at line {}: expected {}, got {}",
@@ -671,10 +680,7 @@ impl PersistentStateStore {
     /// preserving `seq`, `head_hash` chain continuity, all taint digests, and all destination
     /// budgets/locks/sliding windows.
     pub fn compact(&mut self) -> Result<()> {
-        let next_seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("WAL sequence overflow"))?;
+        let next_seq = wal_next_seq(self.seq).ok_or_else(|| anyhow!("WAL sequence overflow"))?;
         let destinations: BTreeMap<String, CompactedDestinationState> = self
             .destinations
             .iter()
@@ -805,36 +811,43 @@ impl PersistentStateStore {
             let next_p_bits = st.persistent_entropy_bits.saturating_add(high_entropy_bits);
             let next_p_chunks = st.persistent_chunks.saturating_add(chunk_count);
 
-            let violation = if st.persistent_locked {
-                Some("persistent_budget_locked_after_exhaustion".to_string())
-            } else if high_entropy_bits > 0 && next_burst > self.policy.burst_max_entropy_bits {
-                Some(format!(
-                    "burst_entropy_budget_exceeded:{next_burst}>{}",
-                    self.policy.burst_max_entropy_bits
-                ))
-            } else if high_entropy_bytes > 0
-                && next_p_bytes > self.policy.persistent_max_entropy_bytes
-            {
-                st.persistent_locked = true;
-                Some(format!(
+            let lock_step = wal_step_persistent_lock(
+                st.persistent_locked,
+                high_entropy_bytes,
+                next_p_bytes,
+                self.policy.persistent_max_entropy_bytes,
+                high_entropy_bits,
+                next_p_bits,
+                self.policy.persistent_max_entropy_bits,
+                chunk_count,
+                next_p_chunks,
+                self.policy.persistent_max_chunks,
+            );
+            st.persistent_locked = lock_step.next_locked;
+
+            let violation = match lock_step.violation {
+                WalPersistentViolation::AlreadyLocked => {
+                    Some("persistent_budget_locked_after_exhaustion".to_string())
+                }
+                _ if high_entropy_bits > 0 && next_burst > self.policy.burst_max_entropy_bits => {
+                    Some(format!(
+                        "burst_entropy_budget_exceeded:{next_burst}>{}",
+                        self.policy.burst_max_entropy_bits
+                    ))
+                }
+                WalPersistentViolation::EntropyBytesExceeded => Some(format!(
                     "persistent_entropy_bytes_exceeded:{next_p_bytes}>{}",
                     self.policy.persistent_max_entropy_bytes
-                ))
-            } else if high_entropy_bits > 0 && next_p_bits > self.policy.persistent_max_entropy_bits
-            {
-                st.persistent_locked = true;
-                Some(format!(
+                )),
+                WalPersistentViolation::EntropyBitsExceeded => Some(format!(
                     "persistent_entropy_bits_exceeded:{next_p_bits}>{}",
                     self.policy.persistent_max_entropy_bits
-                ))
-            } else if chunk_count > 0 && next_p_chunks > self.policy.persistent_max_chunks {
-                st.persistent_locked = true;
-                Some(format!(
+                )),
+                WalPersistentViolation::ChunkQuotaExceeded => Some(format!(
                     "persistent_chunk_quota_exceeded:{next_p_chunks}>{}",
                     self.policy.persistent_max_chunks
-                ))
-            } else {
-                None
+                )),
+                WalPersistentViolation::None => None,
             };
 
             let snap = BudgetSnapshot {
@@ -887,10 +900,7 @@ impl PersistentStateStore {
     }
 
     fn append_op(&mut self, op: WalOp) -> Result<()> {
-        let next_seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("WAL sequence overflow"))?;
+        let next_seq = wal_next_seq(self.seq).ok_or_else(|| anyhow!("WAL sequence overflow"))?;
         let entry_hash = compute_wal_hash(next_seq, &self.head_hash, &op)?;
         let entry = WalEntry {
             seq: next_seq,
@@ -971,13 +981,25 @@ fn apply_op(
             }
             dests.clear();
             for (k, c) in d_map {
+                let lock_step = wal_step_persistent_lock(
+                    c.persistent_locked,
+                    c.persistent_entropy_bytes,
+                    c.persistent_entropy_bytes,
+                    policy.persistent_max_entropy_bytes,
+                    c.persistent_entropy_bits,
+                    c.persistent_entropy_bits,
+                    policy.persistent_max_entropy_bits,
+                    c.persistent_chunks,
+                    c.persistent_chunks,
+                    policy.persistent_max_chunks,
+                );
                 let mut st = DestinationState {
                     total_requests: c.total_requests,
                     total_bytes: c.total_bytes,
                     persistent_entropy_bytes: c.persistent_entropy_bytes,
                     persistent_entropy_bits: c.persistent_entropy_bits,
                     persistent_chunks: c.persistent_chunks,
-                    persistent_locked: c.persistent_locked,
+                    persistent_locked: lock_step.next_locked,
                     burst_events: c.burst_events.iter().copied().collect(),
                     window: VecDeque::new(),
                     window_bytes: 0,
@@ -1010,12 +1032,19 @@ fn apply_op(
                 .persistent_entropy_bits
                 .saturating_add(*high_entropy_bits);
             st.persistent_chunks = st.persistent_chunks.saturating_add(*chunk_count);
-            if st.persistent_entropy_bytes > policy.persistent_max_entropy_bytes
-                || st.persistent_entropy_bits > policy.persistent_max_entropy_bits
-                || st.persistent_chunks > policy.persistent_max_chunks
-            {
-                st.persistent_locked = true;
-            }
+            let lock_step = wal_step_persistent_lock(
+                st.persistent_locked,
+                *high_entropy_bytes,
+                st.persistent_entropy_bytes,
+                policy.persistent_max_entropy_bytes,
+                *high_entropy_bits,
+                st.persistent_entropy_bits,
+                policy.persistent_max_entropy_bits,
+                *chunk_count,
+                st.persistent_chunks,
+                policy.persistent_max_chunks,
+            );
+            st.persistent_locked = lock_step.next_locked;
             if *high_entropy_bits > 0 {
                 let bucket_ms = (*timestamp_ms / 1_000) * 1_000;
                 if let Some(last) = st.burst_events.back_mut() {
@@ -1048,6 +1077,13 @@ fn compute_wal_hash(seq: u64, prev_hash: &str, op: &WalOp) -> Result<String> {
     ctx.update(&(payload.len() as u64).to_le_bytes());
     ctx.update(&payload);
     Ok(hex::encode(ctx.finish().as_ref()))
+}
+
+pub fn recover_wal(
+    state_dir: &Path,
+    policy: BudgetPolicy,
+) -> Result<(PersistentStateStore, WalRecoveryReport)> {
+    PersistentStateStore::open_with_recovery(state_dir, policy)
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
