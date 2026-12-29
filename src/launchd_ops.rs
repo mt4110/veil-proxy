@@ -1257,7 +1257,7 @@ pub fn install_launch_agent(source_plist: &Path, apply: bool) -> Result<LaunchdA
     }
     #[cfg(not(target_os = "macos"))]
     {
-        return Err(anyhow!("launchctl bootstrap is only supported on macOS"));
+        Err(anyhow!("launchctl bootstrap is only supported on macOS"))
     }
     #[cfg(target_os = "macos")]
     {
@@ -1343,7 +1343,7 @@ pub fn uninstall_launch_agent(label: &str, apply: bool) -> Result<LaunchdActionR
     }
     #[cfg(not(target_os = "macos"))]
     {
-        return Err(anyhow!("launchctl bootout is only supported on macOS"));
+        Err(anyhow!("launchctl bootout is only supported on macOS"))
     }
     #[cfg(target_os = "macos")]
     {
