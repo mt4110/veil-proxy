@@ -633,8 +633,21 @@ mod tests {
             .unwrap();
         s.shutdown().await.unwrap();
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let snapshot = state.snapshot();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let snapshot = loop {
+            let snap_now = state.snapshot();
+            if snap_now.received_count >= 1
+                && snap_now.rejected_count >= 1
+                && log.exists()
+                && snap.exists()
+            {
+                break snap_now;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break snap_now;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert_eq!(snapshot.received_count, 1);
         assert_eq!(snapshot.rejected_count, 1);
         assert_eq!(snapshot.io_error_count, 0);
