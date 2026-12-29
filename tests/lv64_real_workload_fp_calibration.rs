@@ -6,6 +6,7 @@ use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use ring::digest::{digest, SHA256, SHA512};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::collections::BTreeSet;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -52,52 +53,85 @@ fn sri_sha256_for(seed: &str) -> String {
     format!("sha256-{}", B64_STANDARD.encode(d.as_ref()))
 }
 
+fn png_crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_adler32(bytes: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in bytes {
+        s1 = (s1 + (b as u32)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(ctype);
+    out.extend_from_slice(data);
+    let crc = png_crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
 fn synth_openssh_ed25519_pubkey_b64(seed: &str) -> String {
-    let pk_bytes = digest(&SHA256, seed.as_bytes());
-    let mut wire = Vec::with_capacity(51);
-    wire.extend_from_slice(&11u32.to_be_bytes());
-    wire.extend_from_slice(b"ssh-ed25519");
-    wire.extend_from_slice(&32u32.to_be_bytes());
-    wire.extend_from_slice(pk_bytes.as_ref());
-    // Force a non-UTF8 byte inside the 32-byte raw curve point so it is unmistakably binary.
-    wire[19] = 0xff;
-    wire[20] = (seed.len() as u8) | 0x80;
-    B64_STANDARD.encode(&wire)
+    // Generate a mathematically valid RFC 8032 Edwards25519 public key whose raw 32-byte point
+    // is non-UTF8 binary (matching real OpenSSH `ssh-ed25519` wire keys).
+    for ctr in 0..256u32 {
+        let seed_bytes = digest(&SHA256, format!("{seed}#{ctr}").as_bytes());
+        let kp = Ed25519KeyPair::from_seed_unchecked(seed_bytes.as_ref()).expect("ed25519 keypair");
+        let pk = kp.public_key().as_ref();
+        if std::str::from_utf8(pk).is_err() {
+            let mut wire = Vec::with_capacity(51);
+            wire.extend_from_slice(&11u32.to_be_bytes());
+            wire.extend_from_slice(b"ssh-ed25519");
+            wire.extend_from_slice(&32u32.to_be_bytes());
+            wire.extend_from_slice(pk);
+            return B64_STANDARD.encode(&wire);
+        }
+    }
+    unreachable!("deterministic Ed25519 seed search always finds a binary public key")
 }
 
 fn synth_valid_small_png_b64(variant: u8) -> String {
-    // Minimal structurally valid 1x1 RGBA PNG:
-    // 8-byte PNG magic + 25-byte IHDR + 23-byte IDAT + 12-byte IEND = 68 bytes (92 Base64 chars).
-    let mut png = Vec::with_capacity(68);
+    // Standards-compliant 1x1 8-bit RGBA PNG (73 raw bytes <= 96 B, 16-byte IDAT <= 32 B)
+    // with exact IEEE CRC-32 on every chunk, RFC 1950 zlib header, RFC 1951 deflate block,
+    // and exact RFC 1950 Adler-32 checksum over the uncompressed 5-byte RGBA scanline.
+    let mut png = Vec::with_capacity(73);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    // IHDR (len = 13)
-    png.extend_from_slice(&13u32.to_be_bytes());
-    png.extend_from_slice(b"IHDR");
-    png.extend_from_slice(&1u32.to_be_bytes()); // width = 1
-    png.extend_from_slice(&1u32.to_be_bytes()); // height = 1
-    png.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
-    png.extend_from_slice(&[0x1f, 0x15, 0xc4, 0x89]); // CRC
-                                                      // IDAT (len = 11, zlib header + compressed pixel + adler, high-bit binary bytes)
-    png.extend_from_slice(&11u32.to_be_bytes());
-    png.extend_from_slice(b"IDAT");
-    png.extend_from_slice(&[
-        0x78,
-        0x9c,
-        0x63,
-        0xf8,
-        0xcf,
-        0xc0,
-        0xf0,
-        0x1f,
-        0x00,
-        0x80 | variant,
-        0xff,
-    ]);
-    png.extend_from_slice(&[0x9a, 0x1c, 0x42, variant]);
-    // IEND (len = 0, exact standard PNG IEND CRC \xae\x42\x60\x82)
-    png.extend_from_slice(&0u32.to_be_bytes());
-    png.extend_from_slice(b"IEND");
-    png.extend_from_slice(b"\xae\x42\x60\x82");
+
+    // IHDR (width = 1, height = 1, bit_depth = 8, color_type = 6 RGBA, comp = 0, filt = 0, interlace = 0)
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+
+    // Uncompressed 1x1 RGBA scanline: filter=0 (None) + 4 RGBA bytes
+    let scanline = [0x00u8, variant, 0x80 | variant, 0xfe, 0xff];
+    let adler = png_adler32(&scanline);
+    let mut idat = Vec::with_capacity(16);
+    idat.extend_from_slice(&[0x78, 0x01]); // RFC 1950 zlib header (CM=8, CINFO=7, FCHECK ok)
+    idat.extend_from_slice(&[0x01, 0x05, 0x00, 0xfa, 0xff]); // RFC 1951 BFINAL=1, BTYPE=00, LEN=5, NLEN=!5
+    idat.extend_from_slice(&scanline);
+    idat.extend_from_slice(&adler.to_be_bytes());
+    push_png_chunk(&mut png, b"IDAT", &idat);
+
+    // IEND
+    push_png_chunk(&mut png, b"IEND", &[]);
     B64_STANDARD.encode(&png)
 }
 
@@ -774,6 +808,194 @@ async fn lv64_positive_attack_controls_100_percent_blocked() {
             "6-char split Base64 exfiltration for `{secret_label}` MUST be blocked before completion"
         );
     }
+
+    sink.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_01_masqueraded_binary_ciphertext_exfiltration_blocked_and_persists_lock() {
+    let sink = IndependentHttpSink::spawn().await.expect("sink");
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+
+    // Build a deterministic forged-CRC PNG IDAT payload (flipping IDAT ciphertext bytes).
+    let valid_png_b64 = synth_valid_small_png_b64(7);
+    let mut forged_png_raw = B64_STANDARD.decode(&valid_png_b64).unwrap();
+    let idat_idx = forged_png_raw
+        .windows(4)
+        .position(|w| w == b"IDAT")
+        .unwrap();
+    forged_png_raw[idat_idx + 8] ^= 0x55;
+    let forged_crc_png_b64 = B64_STANDARD.encode(&forged_png_raw);
+
+    // Build a deterministic non-curve OpenSSH Ed25519 wire string (`AAAAC3NzaC1lZDI1NTE5AAAA...`).
+    let mut non_curve_ssh_b64 = String::new();
+    for ctr in 0..128u32 {
+        let d = digest(&SHA256, format!("r1-01-non-curve-{ctr}").as_bytes());
+        let mut arr: [u8; 32] = d.as_ref().try_into().unwrap();
+        arr[0] |= 0x80;
+        if !veil_proxy::stealth::is_valid_ed25519_public_key_bytes(&arr) {
+            let mut wire = Vec::with_capacity(51);
+            wire.extend_from_slice(&11u32.to_be_bytes());
+            wire.extend_from_slice(b"ssh-ed25519");
+            wire.extend_from_slice(&32u32.to_be_bytes());
+            wire.extend_from_slice(&arr);
+            non_curve_ssh_b64 = B64_STANDARD.encode(&wire);
+            break;
+        }
+    }
+    assert!(non_curve_ssh_b64.starts_with("AAAAC3NzaC1lZDI1NTE5AAAA"));
+
+    // 1. Bare / forged-CRC / non-curve binary ciphertext smuggling MUST charge covert entropy
+    //    and immediately block & trip persistent destination lock on the very first attempt!
+    let immediate_lock_cases: Vec<(&str, String)> = vec![
+        (
+            "bare_64hex_ciphertext",
+            serde_json::json!({
+                "data": sha256_hex_for("r1-01-aes-ciphertext-block-0")
+            })
+            .to_string(),
+        ),
+        (
+            "bare_sha512_sri_ciphertext",
+            serde_json::json!({
+                "chunk": sri_sha512_for("r1-01-sri-ciphertext-block-0")
+            })
+            .to_string(),
+        ),
+        (
+            "forged_crc_png_idat_ciphertext",
+            serde_json::json!({
+                "faviconDataUri": format!("data:image/png;base64,{forged_crc_png_b64}"),
+                "rawPngIconBase64": forged_crc_png_b64
+            })
+            .to_string(),
+        ),
+        (
+            "non_curve_ed25519_wire_ciphertext",
+            serde_json::json!({
+                "public_key": format!("ssh-ed25519 {non_curve_ssh_b64} attacker@host"),
+                "wireKeyBase64": non_curve_ssh_b64
+            })
+            .to_string(),
+        ),
+    ];
+
+    for (label, body) in immediate_lock_cases {
+        let dir = tempdir().unwrap();
+        let workload = format!("r1-01-wk-{label}");
+        let upstream = format!("r1-01-up-{label}");
+        let gw = spawn_gateway(GatewayState::new(
+            GatewayConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                upstream_base_url: format!("http://{}", sink.addr),
+                upstream_id: upstream.clone(),
+                local_auth_token: None,
+                require_json: true,
+                enable_stealth_and_budget: true,
+                workload_id: workload.clone(),
+                ..Default::default()
+            },
+            build_scanner(),
+            CredentialBroker::new(),
+            PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap(),
+            AntiEsrChain::new("e".repeat(64)).unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/v1/r1-01/{label}", gw.addr))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+        let resp = client.request(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            429,
+            "R1-01 `{label}` MUST exceed covert entropy budget and return 429"
+        );
+        assert!(
+            gw.state
+                .store
+                .lock()
+                .unwrap()
+                .is_persistent_locked(&workload, &upstream),
+            "R1-01 `{label}` MUST permanently lock destination"
+        );
+        gw.shutdown().await;
+    }
+
+    // 2. Repeated context-masqueraded 64-hex / sha512- exfiltration across requests & restarts
+    //    MUST exhaust `persistent_max_exempt_artifacts`, charge full covert entropy, and
+    //    irreversibly lock the destination (even after reopening PersistentStateStore).
+    let quota_dir = tempdir().unwrap();
+    let policy = BudgetPolicy {
+        persistent_max_exempt_artifacts: 6,
+        ..BudgetPolicy::default()
+    };
+    let workload = "r1-01-quota-agent";
+    let upstream = "r1-01-quota-upstream";
+
+    {
+        let gw = spawn_gateway(GatewayState::new(
+            GatewayConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                upstream_base_url: format!("http://{}", sink.addr),
+                upstream_id: upstream.to_string(),
+                local_auth_token: None,
+                require_json: true,
+                enable_stealth_and_budget: true,
+                workload_id: workload.to_string(),
+                ..Default::default()
+            },
+            build_scanner(),
+            CredentialBroker::new(),
+            PersistentStateStore::open(quota_dir.path(), policy.clone()).unwrap(),
+            AntiEsrChain::new("f".repeat(64)).unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let mut locked_at = None;
+        for step in 0..10usize {
+            let body = serde_json::json!({
+                "checksum": sha256_hex_for(&format!("masqueraded-64hex-exfil-{step}"))
+            })
+            .to_string();
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/r1-01/quota/{step}", gw.addr))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            if resp.status() == 429 {
+                locked_at = Some(step);
+                break;
+            }
+            assert_eq!(resp.status(), 200);
+        }
+        assert_eq!(
+            locked_at,
+            Some(6),
+            "7th masqueraded 64-hex blob (step 6, 0-indexed) must exhaust quota=6 and lock"
+        );
+        assert!(gw
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .is_persistent_locked(workload, upstream));
+        gw.shutdown().await;
+    }
+
+    // Reopen store from WAL after restart -> destination remains permanently locked!
+    let reopened = PersistentStateStore::open(quota_dir.path(), policy).unwrap();
+    assert!(
+        reopened.is_persistent_locked(workload, upstream),
+        "artifact-quota persistent lock must survive process restart via hash-chained WAL"
+    );
 
     sink.shutdown().await;
 }

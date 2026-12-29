@@ -22,7 +22,7 @@ use crate::fabric::{FabricController, KillSwitchEvent};
 use crate::mcp::McpGate;
 use crate::persistence::{now_epoch_ms, sha256_hex, BudgetSnapshot, PersistentStateStore};
 use crate::scanner::{ScanOutcome, ScannerEngine};
-use crate::stealth::analyze_stealth;
+use crate::stealth::analyze_stealth_with_artifact_budget;
 use crate::strict_json::{
     looks_like_json_container, parse_strict_json, validate_http_request_headers, StrictJsonError,
     MAX_STRICT_JSON_DEPTH,
@@ -951,16 +951,27 @@ async fn handle_request(
 
     // 5. Stealth split reconstruction + persistent exfiltration budget
     let budget_snapshot = if state.config.enable_stealth_and_budget {
-        let prior_window = {
+        let (prior_window, rem_artifact_count, rem_artifact_bytes) = {
             let store = state.store.lock().unwrap();
-            store.window_for(&state.config.workload_id, &state.config.upstream_id)
+            let win = store.window_for(&state.config.workload_id, &state.config.upstream_id);
+            let (rc, rb) = store.remaining_exempt_artifact_budget(
+                &state.config.workload_id,
+                &state.config.upstream_id,
+            );
+            (win, rc, rb)
         };
 
         let mut inspect_strings = extracted_strings.clone();
         if path_and_query.contains('?') {
             inspect_strings.push(path_and_query.clone());
         }
-        let analysis = analyze_stealth(&state.scanner, &inspect_strings, &prior_window);
+        let analysis = analyze_stealth_with_artifact_budget(
+            &state.scanner,
+            &inspect_strings,
+            &prior_window,
+            rem_artifact_count,
+            rem_artifact_bytes,
+        );
 
         if let Some(hit) = analysis.hit {
             let ids: Vec<String> = hit.findings.into_iter().map(|f| f.rule_id).collect();
@@ -976,13 +987,15 @@ async fn handle_request(
 
         let budget_res = {
             let mut store = state.store.lock().unwrap();
-            store.evaluate_and_charge_budget(
+            store.evaluate_and_charge_budget_with_artifacts(
                 &state.config.workload_id,
                 &state.config.upstream_id,
                 now_ms,
                 raw_body.len() as u64,
                 analysis.high_entropy_bytes as u64,
                 analysis.shannon_entropy_bits.round() as u64,
+                analysis.exempted_artifact_count as u64,
+                analysis.exempted_artifact_bytes as u64,
                 &analysis.extracted_fragments,
             )
         };

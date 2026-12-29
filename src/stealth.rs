@@ -35,6 +35,8 @@ pub struct StealthAnalysis {
     pub shannon_entropy_bits: f64,
     pub high_entropy_bytes: usize,
     pub extracted_fragments: Vec<String>,
+    pub exempted_artifact_count: usize,
+    pub exempted_artifact_bytes: usize,
 }
 
 /// Compute Shannon entropy (bits per byte) of a UTF-8 string.
@@ -487,6 +489,261 @@ fn is_sri_binary_integrity_hash(s: &str) -> bool {
     decoded.len() == expected_bytes && is_printable_text(&decoded).is_none()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenignArtifactKind {
+    HexDigestOrRevRange,
+    SriIntegrityHash,
+    OpenSshEd25519Pubkey,
+    SmallVerifiedPng,
+}
+
+type Fe25519 = [u64; 5];
+const FE_MASK51: u64 = (1u64 << 51) - 1;
+const FE_ZERO: Fe25519 = [0; 5];
+const FE_ONE: Fe25519 = [1, 0, 0, 0, 0];
+
+fn fe_from_u64(v: u64) -> Fe25519 {
+    [v & FE_MASK51, v >> 51, 0, 0, 0]
+}
+
+fn fe_load64_le(b: &[u8; 32], offset: usize) -> u64 {
+    let mut tmp = [0u8; 8];
+    tmp.copy_from_slice(&b[offset..offset + 8]);
+    u64::from_le_bytes(tmp)
+}
+
+fn fe_from_canonical_bytes(b: &[u8; 32]) -> Option<Fe25519> {
+    // Reject non-canonical y >= 2^255 - 19 (caller already cleared bit 255).
+    if (b[31] & 0x80) != 0 {
+        return None;
+    }
+    if b[31] == 0x7f && b[1..31].iter().all(|&x| x == 0xff) && b[0] >= 0xed {
+        return None;
+    }
+    Some([
+        fe_load64_le(b, 0) & FE_MASK51,
+        (fe_load64_le(b, 6) >> 3) & FE_MASK51,
+        (fe_load64_le(b, 12) >> 6) & FE_MASK51,
+        (fe_load64_le(b, 19) >> 1) & FE_MASK51,
+        (fe_load64_le(b, 24) >> 12) & FE_MASK51,
+    ])
+}
+
+fn fe_to_canonical_bytes(mut h: Fe25519) -> [u8; 32] {
+    for i in 0..4 {
+        h[i + 1] += h[i] >> 51;
+        h[i] &= FE_MASK51;
+    }
+    let c = h[4] >> 51;
+    h[4] &= FE_MASK51;
+    h[0] += c * 19;
+    h[1] += h[0] >> 51;
+    h[0] &= FE_MASK51;
+
+    // Reduce [p, 2p - 1] into [0, p - 1] where p = 2^255 - 19.
+    let mut q = (h[0] + 19) >> 51;
+    q = (h[1] + q) >> 51;
+    q = (h[2] + q) >> 51;
+    q = (h[3] + q) >> 51;
+    q = (h[4] + q) >> 51;
+
+    h[0] += 19 * q;
+    for i in 0..4 {
+        h[i + 1] += h[i] >> 51;
+        h[i] &= FE_MASK51;
+    }
+    h[4] &= FE_MASK51;
+
+    let mut out = [0u8; 32];
+    let mut acc = 0u128;
+    let mut acc_bits = 0u32;
+    let mut out_idx = 0usize;
+    for limb in h {
+        acc |= (limb as u128) << acc_bits;
+        acc_bits += 51;
+        while acc_bits >= 8 && out_idx < 32 {
+            out[out_idx] = (acc & 0xff) as u8;
+            acc >>= 8;
+            acc_bits -= 8;
+            out_idx += 1;
+        }
+    }
+    if out_idx < 32 {
+        out[out_idx] = (acc & 0x7f) as u8;
+    }
+    out
+}
+
+fn fe_eq(a: &Fe25519, b: &Fe25519) -> bool {
+    fe_to_canonical_bytes(*a) == fe_to_canonical_bytes(*b)
+}
+
+fn fe_add(a: &Fe25519, b: &Fe25519) -> Fe25519 {
+    let mut out = [0u64; 5];
+    let mut carry = 0u64;
+    for i in 0..5 {
+        let s = a[i] + b[i] + carry;
+        out[i] = s & FE_MASK51;
+        carry = s >> 51;
+    }
+    out[0] += carry * 19;
+    out[1] += out[0] >> 51;
+    out[0] &= FE_MASK51;
+    out
+}
+
+fn fe_sub(a: &Fe25519, b: &Fe25519) -> Fe25519 {
+    // Add 2p = [2*(2^51 - 19), 2*(2^51 - 1), ..., 2*(2^51 - 1)] before subtracting b.
+    const TWO_P: [u64; 5] = [
+        0x000f_ffff_ffff_ffda,
+        0x000f_ffff_ffff_fffe,
+        0x000f_ffff_ffff_fffe,
+        0x000f_ffff_ffff_fffe,
+        0x000f_ffff_ffff_fffe,
+    ];
+    let mut out = [0u64; 5];
+    let mut carry = 0u64;
+    for i in 0..5 {
+        let s = (a[i] + TWO_P[i]) - b[i] + carry;
+        out[i] = s & FE_MASK51;
+        carry = s >> 51;
+    }
+    out[0] += carry * 19;
+    out[1] += out[0] >> 51;
+    out[0] &= FE_MASK51;
+    out
+}
+
+fn fe_mul(a: &Fe25519, b: &Fe25519) -> Fe25519 {
+    let (a0, a1, a2, a3, a4) = (
+        a[0] as u128,
+        a[1] as u128,
+        a[2] as u128,
+        a[3] as u128,
+        a[4] as u128,
+    );
+    let (b0, b1, b2, b3, b4) = (
+        b[0] as u128,
+        b[1] as u128,
+        b[2] as u128,
+        b[3] as u128,
+        b[4] as u128,
+    );
+
+    let r0 = a0 * b0 + 19 * (a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1);
+    let mut r1 = a0 * b1 + a1 * b0 + 19 * (a2 * b4 + a3 * b3 + a4 * b2);
+    let mut r2 = a0 * b2 + a1 * b1 + a2 * b0 + 19 * (a3 * b4 + a4 * b3);
+    let mut r3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + 19 * (a4 * b4);
+    let mut r4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+
+    let mut l0 = (r0 as u64) & FE_MASK51;
+    r1 += r0 >> 51;
+    let mut l1 = (r1 as u64) & FE_MASK51;
+    r2 += r1 >> 51;
+    let l2 = (r2 as u64) & FE_MASK51;
+    r3 += r2 >> 51;
+    let l3 = (r3 as u64) & FE_MASK51;
+    r4 += r3 >> 51;
+    let l4 = (r4 as u64) & FE_MASK51;
+    let c4 = (r4 >> 51) as u64;
+
+    l0 += c4 * 19;
+    l1 += l0 >> 51;
+    l0 &= FE_MASK51;
+
+    [l0, l1, l2, l3, l4]
+}
+
+fn fe_sq(a: &Fe25519) -> Fe25519 {
+    fe_mul(a, a)
+}
+
+/// Computes `z^((p - 5) / 8) = z^(2^252 - 3) mod p`.
+fn fe_pow_2_252_minus_3(z: &Fe25519) -> Fe25519 {
+    let mut acc = FE_ONE;
+    for bit in (0..252).rev() {
+        acc = fe_sq(&acc);
+        if bit != 1 {
+            acc = fe_mul(&acc, z);
+        }
+    }
+    acc
+}
+
+fn ed25519_curve_consts() -> &'static (Fe25519, Fe25519) {
+    static CONSTS: std::sync::OnceLock<(Fe25519, Fe25519)> = std::sync::OnceLock::new();
+    CONSTS.get_or_init(|| {
+        // Compute 121666^(p - 2) = 121666^(2^255 - 21) mod p
+        let denom = fe_from_u64(121_666);
+        let mut inv_121666 = FE_ONE;
+        for bit in (0..255).rev() {
+            inv_121666 = fe_sq(&inv_121666);
+            if bit != 2 && bit != 4 {
+                inv_121666 = fe_mul(&inv_121666, &denom);
+            }
+        }
+        let d = fe_sub(&FE_ZERO, &fe_mul(&fe_from_u64(121_665), &inv_121666));
+
+        // Compute sqrt(-1) = 2^((p - 1) / 4) = 2^(2^253 - 5) mod p
+        let two = fe_from_u64(2);
+        let mut sqrt_m1 = FE_ONE;
+        for bit in (0..253).rev() {
+            sqrt_m1 = fe_sq(&sqrt_m1);
+            if bit != 2 {
+                sqrt_m1 = fe_mul(&sqrt_m1, &two);
+            }
+        }
+        (d, sqrt_m1)
+    })
+}
+
+/// RFC 8032 §5.1.3 strict compressed Edwards25519 curve point validation (also rejecting
+/// trivial small-order points with `y in {0, 1, p - 1}`).
+pub fn is_valid_ed25519_public_key_bytes(pk: &[u8; 32]) -> bool {
+    let x_0 = (pk[31] >> 7) & 1;
+    let mut y_bytes = *pk;
+    y_bytes[31] &= 0x7f;
+    let Some(y) = fe_from_canonical_bytes(&y_bytes) else {
+        return false;
+    };
+    let p_minus_1 = fe_sub(&FE_ZERO, &FE_ONE);
+    if fe_eq(&y, &FE_ZERO) || fe_eq(&y, &FE_ONE) || fe_eq(&y, &p_minus_1) {
+        return false;
+    }
+
+    let (d, sqrt_m1) = ed25519_curve_consts();
+    let y2 = fe_sq(&y);
+    let u = fe_sub(&y2, &FE_ONE); // y^2 - 1
+    let v = fe_add(&fe_mul(d, &y2), &FE_ONE); // d * y^2 + 1
+    if fe_eq(&v, &FE_ZERO) {
+        return false;
+    }
+
+    // Candidate root x = u * v^3 * (u * v^7)^((p - 5) / 8) mod p
+    let v2 = fe_sq(&v);
+    let v3 = fe_mul(&v2, &v);
+    let v7 = fe_mul(&fe_sq(&v3), &v);
+    let uv3 = fe_mul(&u, &v3);
+    let uv7 = fe_mul(&u, &v7);
+    let mut x = fe_mul(&uv3, &fe_pow_2_252_minus_3(&uv7));
+
+    let vx2 = fe_mul(&v, &fe_sq(&x));
+    let neg_u = fe_sub(&FE_ZERO, &u);
+    if !fe_eq(&vx2, &u) {
+        if fe_eq(&vx2, &neg_u) {
+            x = fe_mul(&x, sqrt_m1);
+        } else {
+            return false;
+        }
+    }
+
+    let x_bytes = fe_to_canonical_bytes(x);
+    if x_bytes == [0u8; 32] && x_0 == 1 {
+        return false;
+    }
+    true
+}
+
 fn is_openssh_ed25519_pubkey_wire_b64(s: &str) -> bool {
     if !(66..=72).contains(&s.len()) || !s.starts_with("AAAAC3NzaC1lZDI1NTE5AAAA") {
         return false;
@@ -499,13 +756,262 @@ fn is_openssh_ed25519_pubkey_wire_b64(s: &str) -> bool {
     };
     // Exact RFC 8709 OpenSSH Ed25519 public key wire layout:
     // u32(11) || "ssh-ed25519" || u32(32) || 32-byte raw Ed25519 public key (51 bytes total).
-    decoded.len() == 51
-        && &decoded[0..19] == b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 "
-        && is_printable_text(&decoded[19..]).is_none()
+    if decoded.len() != 51
+        || &decoded[0..19] != b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 "
+        || is_printable_text(&decoded[19..]).is_some()
+    {
+        return false;
+    }
+    let Ok(pk): Result<[u8; 32], _> = decoded[19..51].try_into() else {
+        return false;
+    };
+    is_valid_ed25519_public_key_bytes(&pk)
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32_rfc1950(bytes: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in bytes {
+        s1 = (s1 + (b as u32)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    (s2 << 16) | s1
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn next_bit(&mut self) -> Option<u32> {
+        let byte_idx = self.bit_pos >> 3;
+        if byte_idx >= self.data.len() {
+            return None;
+        }
+        let bit = ((self.data[byte_idx] >> (self.bit_pos & 7)) & 1) as u32;
+        self.bit_pos += 1;
+        Some(bit)
+    }
+
+    fn read_bits_le(&mut self, count: u8) -> Option<usize> {
+        let mut val = 0usize;
+        for i in 0..count {
+            val |= (self.next_bit()? as usize) << i;
+        }
+        Some(val)
+    }
+
+    fn read_bits_msb(&mut self, count: u8) -> Option<usize> {
+        let mut val = 0usize;
+        for _ in 0..count {
+            val = (val << 1) | (self.next_bit()? as usize);
+        }
+        Some(val)
+    }
+
+    fn align_to_byte(&mut self) {
+        let rem = self.bit_pos & 7;
+        if rem != 0 {
+            self.bit_pos += 8 - rem;
+        }
+    }
+
+    fn read_aligned_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        self.align_to_byte();
+        let start = self.bit_pos >> 3;
+        let end = start.checked_add(len)?;
+        if end > self.data.len() {
+            return None;
+        }
+        self.bit_pos = end << 3;
+        Some(&self.data[start..end])
+    }
+
+    fn decode_fixed_lit_len(&mut self) -> Option<usize> {
+        let mut code = self.read_bits_msb(7)?;
+        if code <= 0b001_0111 {
+            return Some(256 + code);
+        }
+        code = (code << 1) | (self.next_bit()? as usize);
+        if (0b0011_0000..=0b1011_1111).contains(&code) {
+            return Some(code - 0b0011_0000);
+        }
+        if (0b1100_0000..=0b1100_0111).contains(&code) {
+            return Some(280 + (code - 0b1100_0000));
+        }
+        code = (code << 1) | (self.next_bit()? as usize);
+        if (0b1_1001_0000..=0b1_1111_1111).contains(&code) {
+            return Some(144 + (code - 0b1_1001_0000));
+        }
+        None
+    }
+}
+
+/// Bounded zero-dependency RFC 1951 Stored (`BTYPE=00`) + Fixed-Huffman (`BTYPE=01`) inflator
+/// for tiny PNG `IDAT` payloads (`<= 32` compressed bytes).
+fn inflate_tiny_rfc1951(deflate: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    const LENGTH_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let mut br = BitReader::new(deflate);
+    let mut out = Vec::with_capacity(max_out.min(256));
+
+    loop {
+        let bfinal = br.next_bit()?;
+        let btype = br.read_bits_le(2)?;
+        match btype {
+            0 => {
+                let hdr = br.read_aligned_bytes(4)?;
+                let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+                let nlen = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+                if (len ^ nlen) != 0xFFFF || out.len().saturating_add(len) > max_out {
+                    return None;
+                }
+                let raw = br.read_aligned_bytes(len)?;
+                out.extend_from_slice(raw);
+            }
+            1 => loop {
+                let sym = br.decode_fixed_lit_len()?;
+                if sym < 256 {
+                    if out.len() >= max_out {
+                        return None;
+                    }
+                    out.push(sym as u8);
+                } else if sym == 256 {
+                    break;
+                } else if sym <= 285 {
+                    let l_idx = sym - 257;
+                    let length = LENGTH_BASE[l_idx] + br.read_bits_le(LENGTH_EXTRA[l_idx])?;
+                    let d_idx = br.read_bits_msb(5)?;
+                    if d_idx >= 30 {
+                        return None;
+                    }
+                    let dist = DIST_BASE[d_idx] + br.read_bits_le(DIST_EXTRA[d_idx])?;
+                    if dist == 0 || dist > out.len() || out.len().saturating_add(length) > max_out {
+                        return None;
+                    }
+                    for _ in 0..length {
+                        let b = out[out.len() - dist];
+                        out.push(b);
+                    }
+                } else {
+                    return None;
+                }
+            },
+            _ => return None,
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+
+    // Ensure no trailing unconsumed non-zero smuggling bytes remain after the final block.
+    br.align_to_byte();
+    if (br.bit_pos >> 3) != deflate.len() {
+        return None;
+    }
+    Some(out)
+}
+
+fn verify_png_scanlines(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    bpp: usize,
+    interlace: u8,
+) -> bool {
+    if interlace == 0 {
+        let row_stride = 1 + (width * bpp).div_ceil(8);
+        let expected = match height.checked_mul(row_stride) {
+            Some(n) => n,
+            None => return false,
+        };
+        if raw.len() != expected {
+            return false;
+        }
+        for row in raw.chunks_exact(row_stride) {
+            if row[0] > 4 {
+                return false;
+            }
+        }
+        true
+    } else if interlace == 1 {
+        const ADAM7: [(usize, usize, usize, usize); 7] = [
+            (0, 8, 0, 8),
+            (4, 8, 0, 8),
+            (0, 4, 4, 8),
+            (2, 4, 0, 4),
+            (0, 2, 2, 4),
+            (1, 2, 0, 2),
+            (0, 1, 1, 2),
+        ];
+        let mut cursor = 0usize;
+        for (x0, dx, y0, dy) in ADAM7 {
+            if width <= x0 || height <= y0 {
+                continue;
+            }
+            let pw = (width - x0).div_ceil(dx);
+            let ph = (height - y0).div_ceil(dy);
+            let stride = 1 + (pw * bpp).div_ceil(8);
+            let pass_bytes = match ph.checked_mul(stride) {
+                Some(n) => n,
+                None => return false,
+            };
+            let Some(end) = cursor.checked_add(pass_bytes) else {
+                return false;
+            };
+            if end > raw.len() {
+                return false;
+            }
+            for row in raw[cursor..end].chunks_exact(stride) {
+                if row[0] > 4 {
+                    return false;
+                }
+            }
+            cursor = end;
+        }
+        cursor == raw.len()
+    } else {
+        false
+    }
 }
 
 fn is_chunk_verified_small_png_b64(s: &str) -> bool {
-    if !s.starts_with("iVBORw0KGgo") || s.len() > 5600 {
+    // Raw PNG <= 96 bytes encodes to <= 128 Base64 characters.
+    if !s.starts_with("iVBORw0KGgo") || s.len() > 136 {
         return false;
     }
     let Ok(bytes) = STANDARD
@@ -515,7 +1021,8 @@ fn is_chunk_verified_small_png_b64(s: &str) -> bool {
         return false;
     };
     // Minimum valid PNG: 8-byte signature + 25-byte IHDR + 12-byte IDAT + 12-byte IEND = 57 bytes.
-    if !(57..=4096).contains(&bytes.len()) || is_printable_text(&bytes).is_some() {
+    // Strictly cap raw PNG <= 96 bytes and IDAT <= 32 bytes so secrets cannot be smuggled.
+    if !(57..=96).contains(&bytes.len()) || is_printable_text(&bytes).is_some() {
         return false;
     }
     if &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
@@ -523,8 +1030,16 @@ fn is_chunk_verified_small_png_b64(s: &str) -> bool {
     }
     let mut pos = 8usize;
     let mut saw_ihdr = false;
+    let mut saw_plte = false;
     let mut saw_idat = false;
     let mut saw_iend = false;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut color_type = 0u8;
+    let mut bpp = 0usize;
+    let mut interlace = 0u8;
+    let mut idat_stream: Vec<u8> = Vec::with_capacity(32);
+
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
             as usize;
@@ -533,19 +1048,66 @@ fn is_chunk_verified_small_png_b64(s: &str) -> bool {
             Some(n) if n <= bytes.len() => n,
             _ => return false,
         };
+        let crc_offset = pos + 8 + len;
+        let expected_crc = crc32_ieee(&bytes[pos + 4..crc_offset]);
+        let actual_crc = u32::from_be_bytes([
+            bytes[crc_offset],
+            bytes[crc_offset + 1],
+            bytes[crc_offset + 2],
+            bytes[crc_offset + 3],
+        ]);
+        if actual_crc != expected_crc {
+            return false;
+        }
+        let cdata = &bytes[pos + 8..crc_offset];
+
         if !saw_ihdr {
             if ctype != b"IHDR" || len != 13 {
                 return false;
             }
+            let w = u32::from_be_bytes([cdata[0], cdata[1], cdata[2], cdata[3]]) as usize;
+            let h = u32::from_be_bytes([cdata[4], cdata[5], cdata[6], cdata[7]]) as usize;
+            if !(1..=64).contains(&w) || !(1..=64).contains(&h) {
+                return false;
+            }
+            let bit_depth = cdata[8];
+            color_type = cdata[9];
+            let compression = cdata[10];
+            let filter = cdata[11];
+            interlace = cdata[12];
+            if compression != 0 || filter != 0 || interlace > 1 {
+                return false;
+            }
+            bpp = match (color_type, bit_depth) {
+                (0, 1 | 2 | 4 | 8 | 16) => bit_depth as usize,
+                (2, 8 | 16) => 3 * (bit_depth as usize),
+                (3, 1 | 2 | 4 | 8) => bit_depth as usize,
+                (4, 8 | 16) => 2 * (bit_depth as usize),
+                (6, 8 | 16) => 4 * (bit_depth as usize),
+                _ => return false,
+            };
+            width = w;
+            height = h;
             saw_ihdr = true;
         } else {
             // Strictly allow standard non-text image chunks only (rejects tEXt / zTXt / iTXt smuggling).
             match ctype {
-                b"PLTE" | b"tRNS" | b"sRGB" | b"gAMA" | b"cHRM" | b"pHYs" | b"bKGD" => {}
-                b"IDAT" => saw_idat = true,
+                b"PLTE" => {
+                    if !(3..=768).contains(&len) || !len.is_multiple_of(3) {
+                        return false;
+                    }
+                    saw_plte = true;
+                }
+                b"tRNS" | b"sRGB" | b"gAMA" | b"cHRM" | b"pHYs" | b"bKGD" => {}
+                b"IDAT" => {
+                    if idat_stream.len().saturating_add(len) > 32 {
+                        return false;
+                    }
+                    idat_stream.extend_from_slice(cdata);
+                    saw_idat = true;
+                }
                 b"IEND" => {
-                    let crc = &bytes[pos + 8 + len..next];
-                    if len != 0 || crc != b"\xae\x42\x60\x82" || next != bytes.len() {
+                    if len != 0 || next != bytes.len() {
                         return false;
                     }
                     saw_iend = true;
@@ -556,23 +1118,130 @@ fn is_chunk_verified_small_png_b64(s: &str) -> bool {
         }
         pos = next;
     }
-    saw_ihdr && saw_idat && saw_iend && pos <= bytes.len()
+
+    if !(saw_ihdr && saw_idat && saw_iend) || (color_type == 3 && !saw_plte) {
+        return false;
+    }
+    if !(7..=32).contains(&idat_stream.len()) {
+        return false;
+    }
+
+    // RFC 1950 zlib stream header + deflate + Adler-32 integrity check.
+    let cmf = idat_stream[0];
+    let flg = idat_stream[1];
+    if (cmf & 0x0f) != 8
+        || (cmf >> 4) > 7
+        || (flg & 0x20) != 0
+        || !(((cmf as u16) << 8) | (flg as u16)).is_multiple_of(31)
+    {
+        return false;
+    }
+
+    let max_scanline_bytes = height.saturating_mul(1 + (width * bpp).div_ceil(8)) + 64;
+    if max_scanline_bytes > 33_000 {
+        return false;
+    }
+    let deflate_slice = &idat_stream[2..idat_stream.len() - 4];
+    let Some(decompressed) = inflate_tiny_rfc1951(deflate_slice, max_scanline_bytes) else {
+        return false;
+    };
+    let adler_offset = idat_stream.len() - 4;
+    let expected_adler = u32::from_be_bytes([
+        idat_stream[adler_offset],
+        idat_stream[adler_offset + 1],
+        idat_stream[adler_offset + 2],
+        idat_stream[adler_offset + 3],
+    ]);
+    if adler32_rfc1950(&decompressed) != expected_adler {
+        return false;
+    }
+    verify_png_scanlines(&decompressed, width, height, bpp, interlace)
+}
+
+pub fn classify_benign_non_secret_artifact(s: &str) -> Option<BenignArtifactKind> {
+    if has_known_secret_prefix(s) {
+        return None;
+    }
+    if is_non_printable_lower_hex_digest(s, 40)
+        || is_non_printable_lower_hex_digest(s, 64)
+        || is_git_hex_rev_range(s)
+    {
+        return Some(BenignArtifactKind::HexDigestOrRevRange);
+    }
+    if is_sri_binary_integrity_hash(s) {
+        return Some(BenignArtifactKind::SriIntegrityHash);
+    }
+    if is_openssh_ed25519_pubkey_wire_b64(s) {
+        return Some(BenignArtifactKind::OpenSshEd25519Pubkey);
+    }
+    if is_chunk_verified_small_png_b64(s) {
+        return Some(BenignArtifactKind::SmallVerifiedPng);
+    }
+    None
+}
+
+/// Checks whether the surrounding request strings contain matching benign structured context
+/// (e.g. Git/Cargo/OCI digest metadata, npm SRI lockfile fields, SSH `ssh-ed25519` / `known_hosts`
+/// inventory fields, or `image/png` / `favicon` context). Bare standalone ciphertext blobs or
+/// generic JSON fields (`data`, `frag`, `chunk`, `payload`, `text`, etc.) NEVER qualify.
+pub fn request_has_artifact_context(
+    kind: BenignArtifactKind,
+    current_strings: &[String],
+    artifact: &str,
+) -> bool {
+    current_strings.iter().any(|raw| {
+        let s = raw.trim();
+        if s.is_empty() || s == artifact {
+            return false;
+        }
+        let lc = s.to_ascii_lowercase();
+        match kind {
+            BenignArtifactKind::HexDigestOrRevRange => {
+                lc.contains("checksum")
+                    || lc.contains("commit")
+                    || lc.contains("revrange")
+                    || lc.contains("sha256:")
+                    || lc.contains("sha1:")
+                    || lc == "digest"
+                    || lc.contains("refs/heads/")
+                    || lc.contains("refs/tags/")
+                    || lc.contains("git-receive-pack")
+                    || lc.contains("git-upload-pack")
+                    || lc.contains("diff --git")
+                    || lc.contains("crates.io-index")
+                    || lc.contains("application/vnd.oci.")
+                    || lc.contains("application/vnd.docker.")
+            }
+            BenignArtifactKind::SriIntegrityHash => {
+                lc == "integrity"
+                    || lc.contains("sri")
+                    || lc == "lockfileversion"
+                    || lc.contains("package-lock")
+                    || lc.contains("registry.npmjs.org")
+            }
+            BenignArtifactKind::OpenSshEd25519Pubkey => {
+                s.contains("ssh-ed25519 ")
+                    || lc.contains("known_hosts")
+                    || lc.contains("knownhosts")
+                    || lc == "stricthostkeychecking"
+            }
+            BenignArtifactKind::SmallVerifiedPng => {
+                lc.contains("data:image/png;base64,")
+                    || lc.contains("image/png")
+                    || lc.contains("favicon")
+                    || lc.contains("pngicon")
+            }
+        }
+    })
 }
 
 /// Strictly validates well-known non-secret binary developer/home artifacts (Git 40-hex SHA-1,
 /// Cargo/OCI 64-hex SHA-256, Git `a..b` hex ranges, npm `sha256-/sha384-/sha512-` binary SRI
-/// digests, wire-verified 51-byte `ssh-ed25519` public keys, and chunk-verified non-text small
-/// PNG Base64 icons). Phase 1 & Phase 2 DLP decoding still inspect every string regardless.
+/// digests, curve-verified 51-byte `ssh-ed25519` public keys, and CRC-32/zlib/Adler-32 verified
+/// tiny PNG Base64 icons). Note that `analyze_stealth` additionally requires matching structured
+/// request context and enforces strict per-request and cross-request persistent quotas.
 pub fn is_benign_non_secret_artifact(s: &str) -> bool {
-    if has_known_secret_prefix(s) {
-        return false;
-    }
-    is_non_printable_lower_hex_digest(s, 40)
-        || is_non_printable_lower_hex_digest(s, 64)
-        || is_git_hex_rev_range(s)
-        || is_sri_binary_integrity_hash(s)
-        || is_openssh_ed25519_pubkey_wire_b64(s)
-        || is_chunk_verified_small_png_b64(s)
+    classify_benign_non_secret_artifact(s).is_some()
 }
 
 fn is_known_short_api_hump(lc: &str) -> bool {
@@ -786,7 +1455,7 @@ fn is_rfc6838_mime_type(s: &str) -> bool {
 pub const MAX_EXEMPT_UUIDS_PER_REQUEST: usize = 4;
 
 /// Maximum distinct verified non-secret binary digests / public keys / PNG icons exempted per request.
-pub const MAX_EXEMPT_ARTIFACTS_PER_REQUEST: usize = 16;
+pub const MAX_EXEMPT_ARTIFACTS_PER_REQUEST: usize = 4;
 
 /// Maximum distinct structured benign tokens exempted from Shannon entropy accounting per request.
 /// Counting distinct tokens allows large/deeply-nested business JSON with repeated enums/statuses
@@ -1471,7 +2140,30 @@ pub fn analyze_stealth(
     current_strings: &[String],
     prior_window: &VecDeque<String>,
 ) -> StealthAnalysis {
+    analyze_stealth_with_artifact_budget(
+        scanner,
+        current_strings,
+        prior_window,
+        MAX_EXEMPT_ARTIFACTS_PER_REQUEST,
+        usize::MAX,
+    )
+}
+
+/// Analyze current payload strings with an explicit cross-request persistent artifact exemption
+/// quota (`remaining_artifact_count`, `remaining_artifact_bytes`).
+///
+/// Once the per-request cap (`MAX_EXEMPT_ARTIFACTS_PER_REQUEST`), context requirement, or
+/// cross-request persistent artifact quota is exhausted, any additional binary digest / SRI /
+/// Ed25519 pubkey / PNG string is charged full covert Shannon entropy bits & bytes.
+pub fn analyze_stealth_with_artifact_budget(
+    scanner: &ScannerEngine,
+    current_strings: &[String],
+    prior_window: &VecDeque<String>,
+    remaining_artifact_count: usize,
+    remaining_artifact_bytes: usize,
+) -> StealthAnalysis {
     let fragments = extract_candidate_fragments(current_strings);
+    let effective_artifact_cap = MAX_EXEMPT_ARTIFACTS_PER_REQUEST.min(remaining_artifact_count);
 
     // Compute entropy over compact covert-like fragments (no spaces, code/encoded shape).
     // Uses normalized entropy ratio `H / log2(min(len, 64))` so 4-char chunks
@@ -1481,17 +2173,25 @@ pub fn analyze_stealth(
     let mut high_entropy_bytes = 0usize;
     let mut seen_exempt_uuids: BTreeSet<&str> = BTreeSet::new();
     let mut seen_exempt_artifacts: BTreeSet<&str> = BTreeSet::new();
+    let mut exempted_artifact_bytes = 0usize;
     let mut seen_exempt_tokens: BTreeSet<&str> = BTreeSet::new();
     for f in &fragments {
         if !is_covert_chunk_shape(f) {
             continue;
         }
-        if is_benign_non_secret_artifact(f)
-            && (seen_exempt_artifacts.contains(f.as_str())
-                || seen_exempt_artifacts.len() < MAX_EXEMPT_ARTIFACTS_PER_REQUEST)
-        {
-            seen_exempt_artifacts.insert(f.as_str());
-            continue;
+        if let Some(kind) = classify_benign_non_secret_artifact(f) {
+            if request_has_artifact_context(kind, current_strings, f) {
+                if seen_exempt_artifacts.contains(f.as_str()) {
+                    continue;
+                }
+                if seen_exempt_artifacts.len() < effective_artifact_cap
+                    && exempted_artifact_bytes.saturating_add(f.len()) <= remaining_artifact_bytes
+                {
+                    seen_exempt_artifacts.insert(f.as_str());
+                    exempted_artifact_bytes = exempted_artifact_bytes.saturating_add(f.len());
+                    continue;
+                }
+            }
         }
         if is_benign_structured_token(f) {
             if is_rfc4122_uuid(f) || is_crockford_ulid(f) {
@@ -1519,6 +2219,8 @@ pub fn analyze_stealth(
         }
     }
 
+    let exempted_artifact_count = seen_exempt_artifacts.len();
+
     // Account for dictionary / mnemonic / word-list steganography channels.
     let (stego_bits, stego_bytes) = dictionary_stego_entropy_bits(current_strings);
     total_bits += stego_bits;
@@ -1532,6 +2234,8 @@ pub fn analyze_stealth(
                 shannon_entropy_bits: total_bits,
                 high_entropy_bytes,
                 extracted_fragments: fragments,
+                exempted_artifact_count,
+                exempted_artifact_bytes,
             };
         }
     }
@@ -1582,6 +2286,8 @@ pub fn analyze_stealth(
                     shannon_entropy_bits: total_bits,
                     high_entropy_bytes,
                     extracted_fragments: fragments,
+                    exempted_artifact_count,
+                    exempted_artifact_bytes,
                 };
             }
 
@@ -1592,6 +2298,8 @@ pub fn analyze_stealth(
                     shannon_entropy_bits: total_bits,
                     high_entropy_bytes,
                     extracted_fragments: fragments,
+                    exempted_artifact_count,
+                    exempted_artifact_bytes,
                 };
             }
         }
@@ -1602,6 +2310,8 @@ pub fn analyze_stealth(
         shannon_entropy_bits: total_bits,
         high_entropy_bytes,
         extracted_fragments: fragments,
+        exempted_artifact_count,
+        exempted_artifact_bytes,
     }
 }
 
@@ -1855,5 +2565,141 @@ mod tests {
             res_url.hit.is_some(),
             "expected URL-encoded Base64 secret to be caught"
         );
+    }
+
+    #[test]
+    fn r1_01_validates_ed25519_curve_points_png_crc_zlib_adler_and_context_quota() {
+        use ring::digest::{digest, SHA256, SHA512};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let scanner = test_scanner();
+
+        // 1. Verify internal Ed25519 field constants: 121666 * d == -121665 (mod p) & sqrt(-1)^2 == -1
+        let (d, sqrt_m1) = ed25519_curve_consts();
+        assert!(fe_eq(
+            &fe_mul(d, &fe_from_u64(121_666)),
+            &fe_sub(&FE_ZERO, &fe_from_u64(121_665))
+        ));
+        assert!(fe_eq(&fe_sq(sqrt_m1), &fe_sub(&FE_ZERO, &FE_ONE)));
+
+        // 2. Real Ed25519 public keys pass wire validation; non-curve & non-canonical points fail.
+        let mut real_wire_b64 = String::new();
+        for i in 0..32u32 {
+            let seed_digest = digest(&SHA256, format!("ed25519-test-seed-{i}").as_bytes());
+            let kp = Ed25519KeyPair::from_seed_unchecked(seed_digest.as_ref()).unwrap();
+            let pk = kp.public_key().as_ref();
+            let pk_arr: [u8; 32] = pk.try_into().unwrap();
+            assert!(
+                is_valid_ed25519_public_key_bytes(&pk_arr),
+                "real Ed25519 key #{i} must pass curve point check"
+            );
+            if is_printable_text(pk).is_none() && real_wire_b64.is_empty() {
+                let mut wire = Vec::with_capacity(51);
+                wire.extend_from_slice(&11u32.to_be_bytes());
+                wire.extend_from_slice(b"ssh-ed25519");
+                wire.extend_from_slice(&32u32.to_be_bytes());
+                wire.extend_from_slice(pk);
+                real_wire_b64 = STANDARD.encode(&wire);
+            }
+        }
+        assert!(is_openssh_ed25519_pubkey_wire_b64(&real_wire_b64));
+
+        // Non-canonical y >= 2^255 - 19 must be rejected.
+        let mut non_canonical = [0xffu8; 32];
+        non_canonical[31] = 0x7f;
+        non_canonical[0] = 0xed;
+        assert!(!is_valid_ed25519_public_key_bytes(&non_canonical));
+
+        // Find a deterministic 32-byte non-curve point (quadratic non-residue on Edwards25519)
+        // and prove `AAAAC3NzaC1lZDI1NTE5AAAA...` rejects it.
+        let mut non_curve_wire_b64 = String::new();
+        for ctr in 0..128u32 {
+            let cand = digest(&SHA256, format!("non-curve-attempt-{ctr}").as_bytes());
+            let mut arr: [u8; 32] = cand.as_ref().try_into().unwrap();
+            arr[0] |= 0x80; // non-UTF8
+            if !is_valid_ed25519_public_key_bytes(&arr) {
+                let mut wire = Vec::with_capacity(51);
+                wire.extend_from_slice(&11u32.to_be_bytes());
+                wire.extend_from_slice(b"ssh-ed25519");
+                wire.extend_from_slice(&32u32.to_be_bytes());
+                wire.extend_from_slice(&arr);
+                non_curve_wire_b64 = STANDARD.encode(&wire);
+                break;
+            }
+        }
+        assert!(!non_curve_wire_b64.is_empty());
+        assert!(non_curve_wire_b64.starts_with("AAAAC3NzaC1lZDI1NTE5AAAA"));
+        assert!(!is_openssh_ed25519_pubkey_wire_b64(&non_curve_wire_b64));
+
+        // 3. Real libpng 1x1 Fixed-Huffman PNG passes; forged-CRC IDAT & forged-Adler IDAT fail.
+        let real_1x1_png =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        assert!(is_chunk_verified_small_png_b64(real_1x1_png));
+
+        let mut forged_crc_bytes = STANDARD.decode(real_1x1_png).unwrap();
+        // Flip one bit inside IDAT data without updating CRC
+        let idat_pos = forged_crc_bytes
+            .windows(4)
+            .position(|w| w == b"IDAT")
+            .unwrap();
+        forged_crc_bytes[idat_pos + 6] ^= 0x01;
+        let forged_crc_b64 = STANDARD.encode(&forged_crc_bytes);
+        assert!(!is_chunk_verified_small_png_b64(&forged_crc_b64));
+
+        // Recompute valid chunk CRC-32 over corrupted IDAT zlib/Adler stream -> must STILL fail!
+        let idat_len = u32::from_be_bytes([
+            forged_crc_bytes[idat_pos - 4],
+            forged_crc_bytes[idat_pos - 3],
+            forged_crc_bytes[idat_pos - 2],
+            forged_crc_bytes[idat_pos - 1],
+        ]) as usize;
+        let new_crc = crc32_ieee(&forged_crc_bytes[idat_pos..idat_pos + 4 + idat_len]);
+        let crc_pos = idat_pos + 4 + idat_len;
+        forged_crc_bytes[crc_pos..crc_pos + 4].copy_from_slice(&new_crc.to_be_bytes());
+        let forged_adler_b64 = STANDARD.encode(&forged_crc_bytes);
+        assert!(!is_chunk_verified_small_png_b64(&forged_adler_b64));
+
+        // 4. Bare / generic-key 64-hex, sha512-, Ed25519, and PNG blobs without matching context
+        //    MUST charge full covert Shannon entropy!
+        let hex_ct = {
+            let mut h = hex::encode(digest(&SHA256, b"aes-gcm-ciphertext-block").as_ref());
+            h.replace_range(0..2, "a4");
+            h
+        };
+        let sri_ct = format!(
+            "sha512-{}",
+            STANDARD.encode(digest(&SHA512, b"sri-masqueraded-ciphertext").as_ref())
+        );
+        for bare_strings in [
+            vec!["data".to_string(), hex_ct.clone()],
+            vec!["frag".to_string(), sri_ct.clone()],
+            vec!["blob".to_string(), real_wire_b64.clone()],
+            vec!["payload".to_string(), real_1x1_png.to_string()],
+        ] {
+            let res = analyze_stealth(&scanner, &bare_strings, &VecDeque::new());
+            assert!(
+                res.high_entropy_bytes >= 64 && res.shannon_entropy_bits >= 180.0,
+                "bare/generic-key artifact must charge covert entropy: {res:?}"
+            );
+            assert_eq!(res.exempted_artifact_count, 0);
+        }
+
+        // 5. With valid context, exemptions obey remaining cross-request persistent quota:
+        //    when `remaining_artifact_count == 0`, full covert entropy is charged!
+        let contextual_hex = vec!["checksum".to_string(), hex_ct];
+        let allowed = analyze_stealth_with_artifact_budget(
+            &scanner,
+            &contextual_hex,
+            &VecDeque::new(),
+            4,
+            4096,
+        );
+        assert_eq!(allowed.high_entropy_bytes, 0);
+        assert_eq!(allowed.exempted_artifact_count, 1);
+
+        let exhausted =
+            analyze_stealth_with_artifact_budget(&scanner, &contextual_hex, &VecDeque::new(), 0, 0);
+        assert!(exhausted.high_entropy_bytes >= 64 && exhausted.shannon_entropy_bits >= 200.0);
+        assert_eq!(exhausted.exempted_artifact_count, 0);
     }
 }

@@ -141,6 +141,7 @@ fn fast_test_policy() -> BudgetPolicy {
         persist_window_fragments: true,
         max_wal_entries: 0,
         wal_sync_mode: WalSyncMode::RiskImmediate,
+        ..BudgetPolicy::default()
     }
 }
 
@@ -756,6 +757,7 @@ fn prop_fuzz_persistent_locked_irreversible_across_crash_recovery_and_compaction
             persist_window_fragments: rng.next_bool(),
             max_wal_entries: 0,
             wal_sync_mode: WalSyncMode::RiskImmediate,
+            ..BudgetPolicy::default()
         };
 
         let mut store = PersistentStateStore::open(dir.path(), policy.clone()).unwrap();

@@ -177,23 +177,26 @@ impl ScannerEngine {
             );
         }
 
-        if matches!(profile, RuleProfile::GatewayStrict) {
-            // Require a leading word boundary on JP mobile phone matches so 40/64-char hex digests
-            // whose trailing 11 chars happen to be decimal `0[789]0...` never false-positive.
-            config.rules.insert(
-                "pii.jp.phone.mobile".to_string(),
-                veil_config::RuleConfig {
-                    enabled: true,
-                    pattern: Some(r"\b0[789]0[- ]?[0-9]{4}[- ]?[0-9]{4}\b".to_string()),
-                    validator: Some("jp_phone_mobile".to_string()),
-                    description: Some("JP mobile phone number (word-bounded)".to_string()),
-                    severity: Some("medium".to_string()),
-                    score: Some(66),
-                    category: Some("pii".to_string()),
-                    ..Default::default()
-                },
-            );
-        }
+        // Use ASCII alphanumeric non-continuation boundaries (instead of Unicode `\b`, which
+        // treats Japanese CJK characters as `\w` and would miss `連絡先09012345678です`), while
+        // preventing false positives on 40/64-char hex digests ending in 11 decimal digits.
+        config.rules.insert(
+            "pii.jp.phone.mobile".to_string(),
+            veil_config::RuleConfig {
+                enabled: true,
+                pattern: Some(
+                    r"(?:^|[^0-9A-Za-z])(0[789]0[- ]?[0-9]{4}[- ]?[0-9]{4})(?:$|[^0-9A-Za-z])"
+                        .to_string(),
+                ),
+                description: Some(
+                    "JP mobile phone number (ASCII-alphanumeric bounded, CJK-aware)".to_string(),
+                ),
+                severity: Some("medium".to_string()),
+                score: Some(66),
+                category: Some("pii".to_string()),
+                ..Default::default()
+            },
+        );
 
         let loaded_rules = try_get_all_rules(&config, vec![])
             .map_err(|e| ScannerInitError::RuleLoad(e.to_string()))?;
@@ -467,5 +470,43 @@ mod tests {
         let payload = r#"{"msg":"\u0067hp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}"#;
         let (outcome, _) = engine.scan_request_payload(payload.as_bytes(), true);
         assert!(matches!(outcome, ScanOutcome::CompleteWithFindings { .. }));
+    }
+
+    #[test]
+    fn r1_15_jp_mobile_phone_detects_inline_cjk_while_ignoring_hex_digest_tail() {
+        let engine = ScannerEngine::new(
+            RuleProfile::GatewayStrict,
+            DEFAULT_MAX_BODY_BYTES,
+            DEFAULT_MAX_JSON_DEPTH,
+            Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
+        )
+        .expect("scanner init");
+
+        // 1. Japanese CJK prose immediately surrounding 090/080/070 mobile number MUST be detected.
+        let cjk_payload = r#"{"memo":"連絡先09012345678です"}"#;
+        let (cjk_outcome, _) = engine.scan_request_payload(cjk_payload.as_bytes(), true);
+        match cjk_outcome {
+            ScanOutcome::CompleteWithFindings { findings } => {
+                assert!(
+                    findings.iter().any(|f| f.rule_id == "pii.jp.phone.mobile"),
+                    "expected pii.jp.phone.mobile finding, got {findings:?}"
+                );
+            }
+            other => {
+                panic!("expected CompleteWithFindings for inline CJK JP mobile, got {other:?}")
+            }
+        }
+
+        // 2. 64-hex SHA-256 digest ending in `09012345678` MUST NOT false-positive.
+        let hex_digest_64 = "a4f1c9e8d7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e09012345678";
+        assert_eq!(hex_digest_64.len(), 64);
+        assert!(hex_digest_64.ends_with("09012345678"));
+        let hex_payload = format!(r#"{{"checksum":"{hex_digest_64}"}}"#);
+        let (hex_outcome, _) = engine.scan_request_payload(hex_payload.as_bytes(), true);
+        assert_eq!(
+            hex_outcome,
+            ScanOutcome::CompleteNoFinding,
+            "64-hex digest ending in 09012345678 must not trigger pii.jp.phone.mobile"
+        );
     }
 }

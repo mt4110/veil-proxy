@@ -2105,6 +2105,170 @@ fn validate_daemon_service_uid_gid(uid: u32, gid: u32) -> Result<()> {
     Ok(())
 }
 
+fn contains_shell_metachar_or_whitespace(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '&'
+                    | '|'
+                    | '$'
+                    | '`'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '#'
+                    | '~'
+                    | '!'
+            )
+    })
+}
+
+fn validate_safe_pack_path(name: &str, path: &Path) -> Result<()> {
+    validate_safe_absolute_path(name, path)?;
+    let s = path
+        .to_str()
+        .ok_or_else(|| anyhow!("{name} must be valid UTF-8"))?;
+    if contains_shell_metachar_or_whitespace(s) {
+        return Err(anyhow!(
+            "{name} contains forbidden whitespace or shell metacharacters: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn is_forbidden_system_pack_path(path: &Path) -> bool {
+    const FORBIDDEN_PREFIXES: &[&str] =
+        &["/Library/LaunchDaemons", "/System", "/private/etc", "/etc"];
+    FORBIDDEN_PREFIXES
+        .iter()
+        .any(|prefix| path == Path::new(prefix) || path.starts_with(prefix))
+}
+
+fn verify_pack_dir_not_under_protected_system_paths(dir: &Path) -> Result<()> {
+    if is_forbidden_system_pack_path(dir) {
+        return Err(anyhow!(
+            "refusing SystemDaemon migration pack under protected system path {}",
+            dir.display()
+        ));
+    }
+    let abs_dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve current_dir for migration pack path")?
+            .join(dir)
+    };
+    if is_forbidden_system_pack_path(&abs_dir) {
+        return Err(anyhow!(
+            "refusing SystemDaemon migration pack under protected system path {}",
+            abs_dir.display()
+        ));
+    }
+
+    // Walk upward to the deepest existing ancestor (before create_dir_all) so symlinks
+    // (including dangling symlinks pointing at /Library/LaunchDaemons, /System, or /private/etc)
+    // are caught before creating any directory.
+    let mut cur: &Path = &abs_dir;
+    let mut missing_components = Vec::new();
+    let existing_ancestor = loop {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target = fs::read_link(cur)
+                        .with_context(|| format!("read symlink {}", cur.display()))?;
+                    let resolved_link = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                    };
+                    if is_forbidden_system_pack_path(&resolved_link) {
+                        return Err(anyhow!(
+                            "refusing symlink ancestor {} pointing into protected system path {}",
+                            cur.display(),
+                            resolved_link.display()
+                        ));
+                    }
+                }
+                break cur;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = cur.file_name() {
+                    missing_components.push(name.to_os_string());
+                }
+                let Some(parent) = cur.parent() else {
+                    return Err(anyhow!(
+                        "no existing filesystem ancestor found for {}",
+                        abs_dir.display()
+                    ));
+                };
+                cur = parent;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+
+    // Inspect all symlink ancestors above `existing_ancestor` as well (catches dangling or
+    // multi-hop symlinks to protected paths even on non-macOS test hosts).
+    let mut walk_anc = Some(existing_ancestor);
+    while let Some(anc) = walk_anc {
+        if let Ok(meta) = fs::symlink_metadata(anc) {
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(anc)
+                    .with_context(|| format!("read symlink ancestor {}", anc.display()))?;
+                let resolved_link = if target.is_absolute() {
+                    target
+                } else {
+                    anc.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                };
+                if is_forbidden_system_pack_path(&resolved_link) {
+                    return Err(anyhow!(
+                        "refusing symlink ancestor {} pointing into protected system path {}",
+                        anc.display(),
+                        resolved_link.display()
+                    ));
+                }
+            }
+        }
+        walk_anc = anc.parent();
+    }
+
+    let canon_ancestor = fs::canonicalize(existing_ancestor).with_context(|| {
+        format!(
+            "canonicalize migration pack ancestor {}",
+            existing_ancestor.display()
+        )
+    })?;
+    let mut prospective = canon_ancestor.clone();
+    for comp in missing_components.iter().rev() {
+        prospective.push(comp);
+    }
+    if is_forbidden_system_pack_path(&canon_ancestor) || is_forbidden_system_pack_path(&prospective)
+    {
+        return Err(anyhow!(
+            "refusing to use protected system path {} (resolved to {}) for SystemDaemon migration pack",
+            dir.display(),
+            prospective.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_safe_pack_out_dir(out_dir: &Path) -> Result<()> {
     let s = out_dir
         .to_str()
@@ -2123,15 +2287,7 @@ fn ensure_safe_pack_out_dir(out_dir: &Path) -> Result<()> {
             out_dir.display()
         ));
     }
-    let forbidden_prefixes = ["/Library/LaunchDaemons", "/System"];
-    for prefix in forbidden_prefixes {
-        if out_dir == Path::new(prefix) || out_dir.starts_with(prefix) {
-            return Err(anyhow!(
-                "refusing to write SystemDaemon migration pack into protected system path {}",
-                out_dir.display()
-            ));
-        }
-    }
+    verify_pack_dir_not_under_protected_system_paths(out_dir)?;
     match fs::symlink_metadata(out_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -2158,6 +2314,14 @@ fn ensure_safe_pack_out_dir(out_dir: &Path) -> Result<()> {
         return Err(anyhow!(
             "refusing symlink or non-directory pack dir {}",
             out_dir.display()
+        ));
+    }
+    let canon_out = fs::canonicalize(out_dir)
+        .with_context(|| format!("canonicalize pack dir {}", out_dir.display()))?;
+    if is_forbidden_system_pack_path(&canon_out) {
+        return Err(anyhow!(
+            "refusing SystemDaemon migration pack resolved to protected system path {}",
+            canon_out.display()
         ));
     }
     Ok(())
@@ -2187,6 +2351,18 @@ pub fn build_system_daemon_migration_pack(
     spec: &SystemDaemonPackSpec,
     out_dir: &Path,
 ) -> Result<SystemDaemonPackBuildReport> {
+    for (name, path) in [
+        ("binary_path", &spec.binary_path),
+        ("config_path", &spec.config_path),
+        ("state_dir", &spec.state_dir),
+        ("log_dir", &spec.log_dir),
+        ("handoff_socket", &spec.handoff_socket),
+    ] {
+        validate_safe_pack_path(name, path)?;
+    }
+    if let Some(ref uds) = spec.l2_alert_uds {
+        validate_safe_pack_path("l2_alert_uds", uds)?;
+    }
     ensure_safe_pack_out_dir(out_dir)?;
     validate_daemon_user(&spec.run_as_user)?;
     validate_daemon_group(&spec.run_as_group)?;
@@ -2253,21 +2429,32 @@ pub fn build_system_daemon_migration_pack(
     let listen_s = spec.listen_addr.to_string();
     let health_url = format!("http://{listen_s}/healthz");
 
+    let target_q = shell_single_quote(&target_install_path);
+    let plist_file_q = shell_single_quote(&plist_file);
+    let state_dir_q = shell_single_quote(&state_dir_s);
+    let log_dir_q = shell_single_quote(&log_dir_s);
+    let state_no_idx_q = shell_single_quote(&format!("{state_dir_s}/.metadata_never_index"));
+    let log_no_idx_q = shell_single_quote(&format!("{log_dir_s}/.metadata_never_index"));
+    let bin_q = shell_single_quote(&bin_s);
+    let handoff_q = shell_single_quote(&handoff_s);
+    let user_q = shell_single_quote(user);
+    let group_q = shell_single_quote(group);
+    let sys_target_q = shell_single_quote(&format!("system/{}", spec.label));
+    let health_url_q = shell_single_quote(&health_url);
+
     let mut zero_remnant_cmds = vec![
-        format!(
-            "! /bin/launchctl print system/{} >/dev/null 2>&1",
-            spec.label
-        ),
-        format!("test ! -e {target_install_path}"),
-        format!("sudo /bin/rm -f {handoff_s}"),
-        format!("test ! -S {handoff_s}"),
+        format!("! /bin/launchctl print {sys_target_q} >/dev/null 2>&1"),
+        format!("test ! -e {target_q}"),
+        format!("sudo /bin/rm -f {handoff_q}"),
+        format!("test ! -S {handoff_q}"),
     ];
     if let Some(ref uds) = l2_uds_s {
-        zero_remnant_cmds.push(format!("sudo /bin/rm -f {uds}"));
-        zero_remnant_cmds.push(format!("test ! -S {uds}"));
+        let uds_q = shell_single_quote(uds);
+        zero_remnant_cmds.push(format!("sudo /bin/rm -f {uds_q}"));
+        zero_remnant_cmds.push(format!("test ! -S {uds_q}"));
     }
     zero_remnant_cmds.push(format!(
-        "! /usr/bin/pgrep -u {user} -f '{bin_s}' >/dev/null 2>&1"
+        "! /usr/bin/pgrep -u {user_q} -f {bin_q} >/dev/null 2>&1"
     ));
 
     let manifest = SystemDaemonMigrationManifest {
@@ -2339,18 +2526,16 @@ pub fn build_system_daemon_migration_pack(
         },
         preflight_and_install: SystemDaemonPreflightInstallSpec {
             ordered_commands: vec![
-                format!("sudo /usr/bin/install -d -o {user} -g {group} -m 0700 {state_dir_s}"),
-                format!("sudo /usr/bin/install -d -o {user} -g {group} -m 0700 {log_dir_s}"),
-                format!(
-                    "sudo /usr/bin/touch {state_dir_s}/.metadata_never_index {log_dir_s}/.metadata_never_index"
-                ),
-                format!("/usr/bin/plutil -lint {plist_file}"),
-                format!("sudo /bin/cp {plist_file} {target_install_path}"),
-                format!("sudo /usr/sbin/chown root:wheel {target_install_path}"),
-                format!("sudo /bin/chmod 0644 {target_install_path}"),
-                format!("sudo /bin/launchctl bootstrap system {target_install_path}"),
-                format!("sudo /bin/launchctl enable system/{}", spec.label),
-                format!("/usr/bin/curl -fsS --max-time 5 {health_url}"),
+                format!("sudo /usr/bin/install -d -o {user_q} -g {group_q} -m 0700 {state_dir_q}"),
+                format!("sudo /usr/bin/install -d -o {user_q} -g {group_q} -m 0700 {log_dir_q}"),
+                format!("sudo /usr/bin/touch {state_no_idx_q} {log_no_idx_q}"),
+                format!("/usr/bin/plutil -lint {plist_file_q}"),
+                format!("sudo /bin/cp {plist_file_q} {target_q}"),
+                format!("sudo /usr/sbin/chown root:wheel {target_q}"),
+                format!("sudo /bin/chmod 0644 {target_q}"),
+                format!("sudo /bin/launchctl bootstrap system {target_q}"),
+                format!("sudo /bin/launchctl enable {sys_target_q}"),
+                format!("/usr/bin/curl -fsS --max-time 5 {health_url_q}"),
             ],
             readiness_probe_url: health_url.clone(),
         },
@@ -2368,16 +2553,16 @@ pub fn build_system_daemon_migration_pack(
                 spec.throttle_interval_secs
             ),
             verification_steps: vec![
-                format!("/bin/launchctl print system/{} | /usr/bin/grep -E 'state =|runs ='", spec.label),
-                format!("sudo /bin/launchctl kickstart -kp system/{}", spec.label),
-                format!("/usr/bin/curl -fsS --max-time 5 {health_url}"),
+                format!("/bin/launchctl print {sys_target_q} | /usr/bin/grep -E 'state =|runs ='"),
+                format!("sudo /bin/launchctl kickstart -kp {sys_target_q}"),
+                format!("/usr/bin/curl -fsS --max-time 5 {health_url_q}"),
             ],
         },
         uninstall_and_rollback: SystemDaemonRollbackSpec {
             fallback_launch_agent_label: fallback_label.clone(),
             atomic_uninstall_commands: vec![
                 format!("sudo /bin/launchctl bootout system/{}", spec.label),
-                format!("sudo /bin/rm -f {target_install_path}"),
+                format!("sudo /bin/rm -f {target_q}"),
             ],
             zero_remnant_verification_commands: zero_remnant_cmds,
             launch_agent_fallback_recovery_commands: vec![
@@ -2387,7 +2572,7 @@ pub fn build_system_daemon_migration_pack(
                 format!(
                     "/bin/launchctl kickstart -kp gui/$(/usr/bin/id -u)/{fallback_label}"
                 ),
-                format!("/usr/bin/curl -fsS --max-time 5 {health_url}"),
+                format!("/usr/bin/curl -fsS --max-time 5 {health_url_q}"),
             ],
         },
     };
@@ -2460,9 +2645,13 @@ pub fn validate_system_daemon_migration_pack(
             dir.display()
         ));
     }
-    if dir == Path::new("/Library/LaunchDaemons") || dir.starts_with("/Library/LaunchDaemons") {
+    verify_pack_dir_not_under_protected_system_paths(dir)?;
+    let canon_dir = fs::canonicalize(dir)
+        .with_context(|| format!("canonicalize migration pack directory {}", dir.display()))?;
+    if is_forbidden_system_pack_path(&canon_dir) {
         return Err(anyhow!(
-            "refusing live /Library/LaunchDaemons as pre-production migration pack directory"
+            "refusing protected system path {} as pre-production migration pack directory",
+            canon_dir.display()
         ));
     }
 
@@ -2687,7 +2876,7 @@ pub fn validate_system_daemon_migration_pack(
             )),
         }
 
-        // Isolated paths validation
+        // Isolated paths validation (rejects whitespace & shell metacharacters)
         for (pname, pstr) in [
             ("binary_path", m.isolated_paths.binary_path.as_str()),
             ("config_path", m.isolated_paths.config_path.as_str()),
@@ -2695,12 +2884,12 @@ pub fn validate_system_daemon_migration_pack(
             ("log_dir", m.isolated_paths.log_dir.as_str()),
             ("handoff_socket", m.isolated_paths.handoff_socket.as_str()),
         ] {
-            if let Err(e) = validate_safe_absolute_path(pname, Path::new(pstr)) {
+            if let Err(e) = validate_safe_pack_path(pname, Path::new(pstr)) {
                 errors.push(e.to_string());
             }
         }
         if let Some(ref uds) = m.isolated_paths.l2_alert_uds {
-            if let Err(e) = validate_safe_absolute_path("l2_alert_uds", Path::new(uds)) {
+            if let Err(e) = validate_safe_pack_path("l2_alert_uds", Path::new(uds)) {
                 errors.push(e.to_string());
             }
         }
@@ -4001,5 +4190,119 @@ mod tests {
         let no_bootout_rep = validate_system_daemon_migration_pack(&out_dir).unwrap();
         assert!(!no_bootout_rep.valid);
         assert!(no_bootout_rep.errors.iter().any(|e| e.contains("bootout")));
+    }
+
+    #[test]
+    fn r1_12_rejects_shell_metacharacters_whitespace_and_symlink_to_protected_system_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_spec = sample_pack_spec(tmp.path());
+
+        // 1. Every path field must reject whitespace and every shell metacharacter.
+        let bad_fragments = [
+            "space dir",
+            "semi;id",
+            "amp&id",
+            "pipe|id",
+            "dollar$HOME",
+            "tick`id`",
+            "squote'x",
+            "dquote\"x",
+            "bslash\\x",
+            "lt<in",
+            "gt>out",
+            "lparen(x)",
+            "glob*",
+            "qmark?",
+            "brack[0]",
+            "brace{a}",
+            "hash#comment",
+            "tilde~user",
+            "bang!hist",
+        ];
+
+        for frag in bad_fragments {
+            let bad_p = PathBuf::from(format!("/opt/veil/{frag}/target"));
+            for field_idx in 0..6usize {
+                let mut s = base_spec.clone();
+                match field_idx {
+                    0 => s.binary_path = bad_p.clone(),
+                    1 => s.config_path = bad_p.clone(),
+                    2 => s.state_dir = bad_p.clone(),
+                    3 => s.log_dir = bad_p.clone(),
+                    4 => s.handoff_socket = bad_p.clone(),
+                    _ => s.l2_alert_uds = Some(bad_p.clone()),
+                }
+                let out = tmp.path().join(format!("bad-{field_idx}"));
+                assert!(
+                    SystemDaemonMigrationPack::build(&s, &out).is_err(),
+                    "field #{field_idx} with `{frag}` must be rejected"
+                );
+            }
+        }
+
+        // 2. Valid build single-quotes all paths in generated manifest commands.
+        let good_dir = tmp.path().join("good-quoted-pack");
+        SystemDaemonMigrationPack::build(&base_spec, &good_dir).unwrap();
+        let manifest_bytes = fs::read(good_dir.join(SYSTEM_DAEMON_MANIFEST_FILE)).unwrap();
+        let manifest: SystemDaemonMigrationManifest =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        assert!(manifest
+            .preflight_and_install
+            .ordered_commands
+            .iter()
+            .any(|c| c.contains(&format!("'{}'", base_spec.state_dir.display()))));
+        assert!(manifest
+            .preflight_and_install
+            .ordered_commands
+            .iter()
+            .any(|c| c.contains("'/Library/LaunchDaemons/com.veil.proxy.daemon.plist'")));
+        assert!(manifest
+            .uninstall_and_rollback
+            .zero_remnant_verification_commands
+            .iter()
+            .any(|c| c.contains(&format!("'{}'", base_spec.handoff_socket.display()))));
+
+        // 3. Direct and symlinked ancestors resolving to /Library/LaunchDaemons, /System, or /private/etc
+        //    must be rejected before creating any subdirectory.
+        for protected in ["/Library/LaunchDaemons", "/System", "/private/etc", "/etc"] {
+            assert!(
+                SystemDaemonMigrationPack::build(&base_spec, Path::new(protected)).is_err(),
+                "direct protected path `{protected}` must be rejected"
+            );
+            assert!(
+                SystemDaemonMigrationPack::build(
+                    &base_spec,
+                    &Path::new(protected).join("veil-subpack")
+                )
+                .is_err(),
+                "child of protected path `{protected}` must be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        for (idx, target) in ["/Library/LaunchDaemons", "/System", "/private/etc"]
+            .iter()
+            .enumerate()
+        {
+            let link_anc = tmp.path().join(format!("escape-link-{idx}"));
+            std::os::unix::fs::symlink(target, &link_anc).unwrap();
+
+            // Symlink itself as out_dir
+            assert!(
+                SystemDaemonMigrationPack::build(&base_spec, &link_anc).is_err(),
+                "symlink `{}` -> `{target}` must be rejected",
+                link_anc.display()
+            );
+            // Non-existent nested child beneath symlink ancestor -> must fail BEFORE create_dir_all
+            let nested_under_link = link_anc.join("veil-nested-escape-pack").join("sub");
+            assert!(
+                SystemDaemonMigrationPack::build(&base_spec, &nested_under_link).is_err(),
+                "nested out_dir under symlink ancestor -> `{target}` must be rejected"
+            );
+            assert!(
+                validate_system_daemon_migration_pack(&link_anc).is_err(),
+                "validator must reject symlink to `{target}`"
+            );
+        }
     }
 }
