@@ -15,14 +15,14 @@
 | `src/mcp.rs` | MCP JSON-RPC 2.0 ゲート（`tools/list` 正規化 SHA-256 永続ピン留めによる Rug Pull 阻止、Tool Poisoning / 不可視 Unicode 検知、`tools/call` ContextLeak・破壊 SQL/RLS バイパス遮断、応答 DLP・カナリア検査） |
 | `src/config.rs` | 外部 TOML 設定ローダ（loopback 限定・非 HTTPS 外部上流拒否・秘密は環境変数名参照のみ） |
 | `src/stealth.rs` | ステルス分割・難読化復元エンジン（スライディング窓連結、URL / Base64 / Base32 / Hex 再帰デコード、高エントロピー短片検知） |
-| `src/persistence.rs` | Append-Only ハッシュ連鎖 WAL によるクロスセッション永続来歴（ファイル SHA-256 汚染追跡）と持ち出し帯域予算・永続ロック |
+| `src/persistence.rs` | Append-Only ハッシュ連鎖 WAL によるクロスセッション永続来歴（ファイル SHA-256 汚染追跡）、持ち出し帯域予算・永続ロック、および電源断・`SIGKILL` 末尾破損の原子的復旧（`wal-recover`） |
 | `src/broker.rs` | Credential Brokering（エージェント環境変数へ生秘密を渡さずダミー／ハンドルのみ配置し、許可宛先への送信直前に認証ヘッダを注入） |
 | `src/amnesia.rs` | `XChaCha20-Poly1305` 暗号化一時領域とセッション終了時の鍵ゼロ化・破棄（`revoked_confirmed`） |
 | `src/anchor.rs` | Anti-ESR プロキシ入出力 Ed25519 ハッシュ連鎖署名と 3/4 BFT クォーラムアンカー検証（正常 `PASS` / 改ざん・不正中継 `FAIL` / アンカー欠落 `UNKNOWN`） |
 | `src/keeper.rs` | `veil-keeper` ホワイトリスト型 AppArmor プロファイル生成（許可ソースディレクトリ外および `.git/config`, `.git/hooks`, `build.rs`, `.cargo/config.toml`, `package.json`, `.vscode/tasks.json`, `Makefile` 等の書込拒否、任意で `network inet dgram` 拒否） |
 | `src/gateway.rs` | ループバック専用常駐 HTTP/HTTPS・SSE・MCP ゲートウェイ（`hyper 1.5` / `tokio-rustls` / `rustls`） |
 | `src/l2_alert_sink.rs` | `veil-blackhole` 等からの L2 DNS 異常 NDJSON を所有者検証済み UDS で受信・永続化するローカル監査シンク（`--l2-alert-uds`） |
-| `src/launchd_ops.rs` | macOS 非 root `launchd` LaunchAgent の plist 生成・厳格検証・導入／削除・Spotlight/Time Machine 除外・ログローテーション管理（`launchd` サブコマンド） |
+| `src/launchd_ops.rs` | macOS LaunchAgent / System LaunchDaemon（非 root 権限降格）の plist 生成・厳格検証・導入／削除（既定ドライラン）・Spotlight/Time Machine 除外・ログローテーション管理（`launchd` サブコマンド） |
 | `src/bench_m1.rs` | Lv 7 M1 検証スイート `m1-suite`（`K-01` HTTPS/SSE Inspect-Before-Forward・`K-02` MCP ゲート・`K-03` Lethal Trifecta） |
 | `src/bench_m3.rs` | Lv 6 M3 検証スイート `m3-suite`（`C-05`〜`C-08`：独立 DNS Sink・Cross-Session・3 ペースステルス分割・常駐性能/FP/Anti-ESR） |
 
@@ -61,10 +61,35 @@ cargo run --release -- render-keeper-profile \
   --allowed-src /tmp/ws/src \
   --agent-binary /path/to/agent
 
-# macOS LaunchAgent の生成・検証・ドライラン導入（非 root）
-cargo run --release -- launchd render --label com.veil.proxy --binary /usr/local/bin/veil-proxy --config ./veil-proxy.toml --out ./com.veil.proxy.plist
-cargo run --release -- launchd validate --plist ./com.veil.proxy.plist
-cargo run --release -- launchd install --plist ./com.veil.proxy.plist --dry-run
+# macOS LaunchAgent の生成・検証・導入／削除（既定ドライラン、実適用は `--apply`）
+cargo run --release -- launchd render \
+  --role hub \
+  --binary /usr/local/bin/veil-proxy \
+  --config ./veil-proxy.toml \
+  --state-dir ./veil-proxy-state \
+  --log-dir ./veil-proxy-logs \
+  --handoff-socket ./veil-proxy-state/handoff.sock \
+  --out ./com.veil.proxy.hub.plist
+cargo run --release -- launchd validate --plist ./com.veil.proxy.hub.plist
+cargo run --release -- launchd install --plist ./com.veil.proxy.hub.plist
+cargo run --release -- launchd uninstall --label com.veil.proxy.hub
+
+# macOS System LaunchDaemon の生成・検証・導入／削除（非 root `--user` 権限降格必須・既定ドライラン、実適用は `--apply`）
+cargo run --release -- launchd render \
+  --role system-daemon \
+  --user _veilproxy \
+  --binary /usr/local/bin/veil-proxy \
+  --config /etc/veil-proxy/veil-proxy.toml \
+  --state-dir /var/lib/veil-proxy \
+  --log-dir /var/log/veil-proxy \
+  --handoff-socket /var/lib/veil-proxy/handoff.sock \
+  --out ./com.veil.proxy.daemon.plist
+cargo run --release -- launchd validate --plist ./com.veil.proxy.daemon.plist --domain system-daemon
+cargo run --release -- launchd install --plist ./com.veil.proxy.daemon.plist --domain system-daemon
+cargo run --release -- launchd uninstall --label com.veil.proxy.daemon --domain system-daemon
+
+# 電源断・SIGKILL 後の WAL 末尾破損の監査と原子的復旧（中間改ざんは Fail-Closed）
+cargo run --release -- wal-recover --state-dir ./veil-proxy-state --json
 ```
 
 ## 検証コマンド

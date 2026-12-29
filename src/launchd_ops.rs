@@ -1,13 +1,17 @@
-//! macOS `launchd` LaunchAgent lifecycle management, XML-safe plist rendering/validation,
-//! Spotlight/Time Machine log-directory hygiene, and bounded log rotation (`Lv 43`).
+//! macOS `launchd` LaunchAgent & least-privilege System `LaunchDaemon` lifecycle management,
+//! XML-safe plist rendering/validation, Spotlight/Time Machine log-directory hygiene, and
+//! bounded log rotation (`Lv 43` / `Lv 55`).
 //!
 //! Security boundaries:
-//! - Defaults to least-privilege non-root LaunchAgent (`~/Library/LaunchAgents/<label>.plist`).
+//! - Strictly separates non-root `LaunchAgent` (`~/Library/LaunchAgents/<label>.plist`, `Hub`/`Agent`)
+//!   from pre-login least-privilege `LaunchDaemon` (`/Library/LaunchDaemons/<label>.plist`, `SystemDaemon`).
 //! - Enforces strict `com.veil.` label allowlisting (`[A-Za-z0-9._-]+`, no path traversal).
+//! - Rejects privileged daemon principals (`root`, `0`, `wheel`, `admin`) fail-closed and requires
+//!   explicit non-root `UserName` (plus optional non-privileged `GroupName`) for `SystemDaemon`.
 //! - Rejects non-loopback socket activation bindings fail-closed via structural plist parsing.
 //! - Uses `O_NOFOLLOW`, bounded single-FD reads, and `create_new` + `rename` atomic writes.
-//! - Mutations (`install`, `reload`, `uninstall`) default to dry-run and require explicit
-//!   `--apply` to invoke `launchctl` or write under `~/Library/LaunchAgents/`.
+//! - Mutations (`install`, `uninstall`) default to dry-run and require explicit `--apply`
+//!   (and `SystemDaemon --apply` additionally refuses non-root execution).
 
 use anyhow::{anyhow, Context, Result};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -30,13 +34,34 @@ const MAX_XML_DEPTH: usize = 32;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchdDomain {
+    /// Per-user non-root LaunchAgent (`~/Library/LaunchAgents/<label>.plist`)
+    #[default]
+    LaunchAgent,
+    /// Pre-login least-privilege System LaunchDaemon (`/Library/LaunchDaemons/<label>.plist`)
+    SystemDaemon,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchdRole {
-    /// Mac mini always-on hub (socket activation + L2 UDS + BFT audit rotation)
+    /// Mac mini always-on hub (user LaunchAgent: socket activation + L2 UDS + BFT audit rotation)
     Hub,
     /// MacBook mobile workstation agent gateway (least-privilege user LaunchAgent)
     Agent,
+    /// Mac mini pre-login least-privilege System LaunchDaemon (`/Library/LaunchDaemons`)
+    SystemDaemon,
+}
+
+impl LaunchdRole {
+    pub fn domain(self) -> LaunchdDomain {
+        match self {
+            Self::Hub | Self::Agent => LaunchdDomain::LaunchAgent,
+            Self::SystemDaemon => LaunchdDomain::SystemDaemon,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,10 +76,15 @@ pub struct LaunchdProfileSpec {
     pub handoff_socket: PathBuf,
     pub l2_alert_uds: Option<PathBuf>,
     pub throttle_interval_secs: u32,
+    #[serde(default)]
+    pub run_as_user: Option<String>,
+    #[serde(default)]
+    pub run_as_group: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaunchdValidationReport {
+    pub domain: LaunchdDomain,
     pub label: String,
     pub plist_path: String,
     pub plutil_checked: bool,
@@ -105,17 +135,26 @@ fn contains_control_chars(s: &str) -> bool {
 }
 
 fn validate_safe_absolute_path(name: &str, path: &Path) -> Result<()> {
-    if !path.is_absolute() {
-        return Err(anyhow!(
-            "{name} must be an absolute path: {}",
-            path.display()
-        ));
-    }
     let s = path
         .to_str()
         .ok_or_else(|| anyhow!("{name} must be valid UTF-8"))?;
+    if !path.is_absolute() || !s.starts_with('/') {
+        return Err(anyhow!(
+            "{name} must be an absolute path starting with `/`: {}",
+            path.display()
+        ));
+    }
     if contains_control_chars(s) {
         return Err(anyhow!("{name} contains forbidden control characters"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(anyhow!(
+            "{name} must not contain `..` path traversal components: {}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -126,6 +165,53 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+const FORBIDDEN_DAEMON_USERS: &[&str] = &["root", "0", "wheel", "admin"];
+const FORBIDDEN_DAEMON_GROUPS: &[&str] = &["root", "0", "wheel", "admin"];
+
+fn validate_daemon_principal(field: &str, value: &str, forbidden: &[&str]) -> Result<()> {
+    if value.is_empty() {
+        return Err(anyhow!("{field} must not be empty"));
+    }
+    if contains_control_chars(value) {
+        return Err(anyhow!("{field} contains forbidden control characters"));
+    }
+    let lowered = value.to_ascii_lowercase();
+    if forbidden.contains(&lowered.as_str()) {
+        return Err(anyhow!(
+            "refusing privileged {field} `{value}` for least-privilege SystemDaemon"
+        ));
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() > 32 {
+        return Err(anyhow!(
+            "{field} exceeds maximum length of 32 ASCII characters: {value}"
+        ));
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first == b'_') {
+        return Err(anyhow!(
+            "{field} must match ASCII [a-z_][a-z0-9._-]{{0,31}}: {value}"
+        ));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(anyhow!(
+            "{field} must match ASCII [a-z_][a-z0-9._-]{{0,31}}: {value}"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_daemon_user(user: &str) -> Result<()> {
+    validate_daemon_principal("UserName", user, FORBIDDEN_DAEMON_USERS)
+}
+
+pub fn validate_daemon_group(group: &str) -> Result<()> {
+    validate_daemon_principal("GroupName", group, FORBIDDEN_DAEMON_GROUPS)
 }
 
 pub fn validate_spec(spec: &LaunchdProfileSpec) -> Result<()> {
@@ -156,17 +242,37 @@ pub fn validate_spec(spec: &LaunchdProfileSpec) -> Result<()> {
     if let Some(uds) = &spec.l2_alert_uds {
         validate_safe_absolute_path("l2_alert_uds", uds)?;
     }
+    match spec.role {
+        LaunchdRole::Hub | LaunchdRole::Agent => {
+            if spec.run_as_user.is_some() || spec.run_as_group.is_some() {
+                return Err(anyhow!(
+                    "LaunchAgent roles (hub/agent) must not set run_as_user or run_as_group"
+                ));
+            }
+        }
+        LaunchdRole::SystemDaemon => {
+            let user = spec.run_as_user.as_deref().ok_or_else(|| {
+                anyhow!("SystemDaemon role requires explicit non-root run_as_user")
+            })?;
+            validate_daemon_user(user)?;
+            if let Some(group) = spec.run_as_group.as_deref() {
+                validate_daemon_group(group)?;
+            }
+        }
+    }
     Ok(())
 }
 
-/// Render a hardened, XML-escaped macOS LaunchAgent plist.
+/// Render a hardened, XML-escaped macOS LaunchAgent or pre-login System LaunchDaemon plist.
 ///
 /// Key hardening properties:
 /// - `KeepAlive -> SuccessfulExit = false` (auto-recovers on crash / `SIGKILL`, respects clean stop)
 /// - `Umask = 63` (`0o077`, owner-only files by default)
 /// - `Sockets.veil_proxy_http` bound strictly to loopback (`127.0.0.1` / `::1`)
-/// - `LimitLoadToSessionType`: `["Aqua", "Background"]` for hub (supports `launchctl bootstrap gui/<uid>`
-///   on logged-in macOS hosts as well as headless `user/<uid>` background sessions) and `"Aqua"` for agent.
+/// - For `Hub` / `Agent` (`LaunchAgent`): sets `LimitLoadToSessionType` and omits `UserName`/`GroupName`.
+/// - For `SystemDaemon` (`/Library/LaunchDaemons`): omits `LimitLoadToSessionType` (enabling
+///   pre-login auto-start after reboot/power outage) and emits explicit non-root `UserName`
+///   (and optional `GroupName`) so `launchd` drops privileges before exec.
 pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
     validate_spec(spec)?;
     let sock_family = if spec.listen_addr.is_ipv6() {
@@ -195,15 +301,35 @@ pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
         .map(|a| format!("    <string>{}</string>\n", xml_escape(a)))
         .collect();
 
-    let session_type_xml = match spec.role {
+    let scope_header_xml = match spec.role {
         LaunchdRole::Hub => concat!(
             "  <key>LimitLoadToSessionType</key>\n",
             "  <array>\n",
             "    <string>Aqua</string>\n",
             "    <string>Background</string>\n",
             "  </array>\n"
-        ),
-        LaunchdRole::Agent => "  <key>LimitLoadToSessionType</key><string>Aqua</string>\n",
+        )
+        .to_owned(),
+        LaunchdRole::Agent => {
+            "  <key>LimitLoadToSessionType</key><string>Aqua</string>\n".to_owned()
+        }
+        LaunchdRole::SystemDaemon => {
+            let user = spec
+                .run_as_user
+                .as_deref()
+                .ok_or_else(|| anyhow!("SystemDaemon requires run_as_user"))?;
+            let mut s = format!(
+                "  <key>UserName</key><string>{}</string>\n",
+                xml_escape(user)
+            );
+            if let Some(group) = spec.run_as_group.as_deref() {
+                s.push_str(&format!(
+                    "  <key>GroupName</key><string>{}</string>\n",
+                    xml_escape(group)
+                ));
+            }
+            s
+        }
     };
 
     Ok(format!(
@@ -213,7 +339,7 @@ pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
             "<plist version=\"1.0\">\n",
             "<dict>\n",
             "  <key>Label</key><string>{label}</string>\n",
-            "{session_type_xml}",
+            "{scope_header_xml}",
             "  <key>ProgramArguments</key>\n",
             "  <array>\n",
             "{args_xml}",
@@ -243,7 +369,7 @@ pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
             "</plist>\n"
         ),
         label = xml_escape(&spec.label),
-        session_type_xml = session_type_xml,
+        scope_header_xml = scope_header_xml,
         args_xml = args_xml,
         state_dir = xml_escape(&spec.state_dir.to_string_lossy()),
         stdout_log = xml_escape(&stdout_log.to_string_lossy()),
@@ -282,7 +408,7 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = opts
         .open(path)
         .with_context(|| format!("open file {}", path.display()))?;
@@ -312,6 +438,17 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
 /// Atomically write a plist file (`0644`) using `create_new` + `O_NOFOLLOW` + `sync_all` + `rename`,
 /// refusing symlink parent directories or symlink destination paths.
 pub fn write_plist_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
+    write_plist_atomic_with_owner(dst, bytes, None)
+}
+
+fn write_plist_atomic_with_owner(
+    dst: &Path,
+    bytes: &[u8],
+    owner: Option<(u32, u32)>,
+) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = owner;
+
     let parent = dst
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -353,11 +490,17 @@ pub fn write_plist_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+    opts.mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut file = opts
         .open(&tmp)
         .with_context(|| format!("create temp plist {}", tmp.display()))?;
     let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        if let Some((uid, gid)) = owner {
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
+                .with_context(|| format!("fchown {uid}:{gid} on temp plist {}", tmp.display()))?;
+        }
         #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(0o644))?;
         file.write_all(bytes)?;
@@ -422,7 +565,8 @@ pub fn harden_service_dir(dir: &Path) -> Result<()> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let f = opts.open(&no_index)?;
         #[cfg(unix)]
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -530,6 +674,15 @@ impl<'a> XmlPlistParser<'a> {
                 let end = rem
                     .find('>')
                     .ok_or_else(|| anyhow!("unclosed DOCTYPE declaration"))?;
+                let inner = &rem["<!DOCTYPE".len()..end];
+                if inner.contains('[')
+                    || inner.contains('<')
+                    || inner.to_ascii_uppercase().contains("<!ENTITY")
+                {
+                    return Err(anyhow!(
+                        "XML DOCTYPE internal DTD subset or ENTITY declaration is rejected"
+                    ));
+                }
                 self.pos += end + 1;
             } else {
                 break;
@@ -705,6 +858,45 @@ fn parse_xml_plist_to_json(xml: &str) -> Result<Value> {
 }
 
 #[cfg(target_os = "macos")]
+fn lint_plist_bytes_via_plutil(bytes: &[u8]) -> Result<()> {
+    let mut child = Command::new("/usr/bin/plutil")
+        .args(["-lint", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("execute /usr/bin/plutil -lint -")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("failed to open stdin for plutil -lint"))?;
+    let output = std::thread::scope(|s| -> Result<std::process::Output> {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            stdin.write_all(bytes)?;
+            stdin.flush()?;
+            drop(stdin);
+            Ok(())
+        });
+        let out = child
+            .wait_with_output()
+            .context("wait for /usr/bin/plutil -lint")?;
+        let _ = writer.join();
+        Ok(out)
+    })?;
+    if !output.status.success() {
+        let msg = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        let detail = if !err.trim().is_empty() {
+            err.trim().to_owned()
+        } else {
+            msg.trim().to_owned()
+        };
+        return Err(anyhow!("plutil -lint failed: {detail}"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn convert_plist_bytes_via_plutil(bytes: &[u8]) -> Result<Value> {
     let mut child = Command::new("/usr/bin/plutil")
         .args(["-convert", "json", "-o", "-", "-"])
@@ -745,6 +937,10 @@ fn convert_plist_bytes_via_plutil(bytes: &[u8]) -> Result<Value> {
     Ok(val)
 }
 
+const ALLOWED_SOCKET_KEYS: &[&str] = &["SockType", "SockFamily", "SockNodeName", "SockServiceName"];
+
+const ALLOWED_PROCESS_TYPES: &[&str] = &["Background", "Standard", "Adaptive", "Interactive"];
+
 fn validate_socket_entry(
     sock_name: &str,
     entry: &Value,
@@ -757,25 +953,64 @@ fn validate_socket_entry(
         ));
         return;
     };
-    if obj.contains_key("SockPathName") {
-        errors.push(format!(
-            "Sockets.{sock_name} uses SockPathName instead of loopback SockNodeName"
-        ));
-        return;
+    for key in obj.keys() {
+        if !ALLOWED_SOCKET_KEYS.contains(&key.as_str()) {
+            if key == "SockPathName" {
+                errors.push(format!(
+                    "Sockets.{sock_name} uses disallowed key SockPathName instead of loopback SockNodeName"
+                ));
+            } else {
+                errors.push(format!(
+                    "disallowed socket key rejected in Sockets.{sock_name}: {key}"
+                ));
+            }
+        }
     }
-    match obj.get("SockNodeName").and_then(Value::as_str) {
-        Some(node) if node == "127.0.0.1" || node == "::1" => {
-            loopback_nodes.push(format!("{sock_name}={node}"));
+    if let Some(sock_type) = obj.get("SockType") {
+        if sock_type.as_str() != Some("stream") {
+            errors.push(format!(
+                "invalid SockType in Sockets.{sock_name}: expected \"stream\""
+            ));
+        }
+    }
+    let node_family = match obj.get("SockNodeName").and_then(Value::as_str) {
+        Some("127.0.0.1") => {
+            loopback_nodes.push(format!("{sock_name}=127.0.0.1"));
+            Some("IPv4")
+        }
+        Some("::1") => {
+            loopback_nodes.push(format!("{sock_name}=::1"));
+            Some("IPv6")
         }
         Some(node) => {
             errors.push(format!(
                 "non-loopback SockNodeName rejected in Sockets.{sock_name}: {node}"
             ));
+            None
         }
         None => {
             errors.push(format!(
                 "missing SockNodeName in Sockets.{sock_name} stanza"
             ));
+            None
+        }
+    };
+    if let Some(sock_family) = obj.get("SockFamily") {
+        match sock_family.as_str() {
+            Some(family @ ("IPv4" | "IPv6")) => {
+                if let Some(expected_family) = node_family {
+                    if family != expected_family {
+                        errors.push(format!(
+                            "SockFamily mismatch in Sockets.{sock_name}: SockFamily={family} does not match SockNodeName family {expected_family}"
+                        ));
+                    }
+                }
+            }
+            _ => {
+                errors.push(format!(
+                    "invalid SockFamily in Sockets.{sock_name}: expected \"IPv4\" or \"IPv6\""
+                ));
+            }
         }
     }
     match obj.get("SockServiceName").and_then(Value::as_str) {
@@ -810,9 +1045,26 @@ const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
     "Sockets",
 ];
 
+const ALLOWED_DAEMON_TOP_LEVEL_KEYS: &[&str] = &[
+    "Label",
+    "UserName",
+    "GroupName",
+    "ProgramArguments",
+    "WorkingDirectory",
+    "StandardOutPath",
+    "StandardErrorPath",
+    "Umask",
+    "RunAtLoad",
+    "KeepAlive",
+    "ThrottleInterval",
+    "ProcessType",
+    "Sockets",
+];
+
 fn validate_plist_value(
     root: &Value,
     plist_path: &Path,
+    domain: LaunchdDomain,
     plutil_checked: bool,
     plutil_ok: bool,
     mut checks_passed: Vec<String>,
@@ -822,6 +1074,7 @@ fn validate_plist_value(
     let Some(dict) = root.as_object() else {
         errors.push("plist root must be a dictionary".to_owned());
         return LaunchdValidationReport {
+            domain,
             label,
             plist_path: plist_path.display().to_string(),
             plutil_checked,
@@ -832,12 +1085,23 @@ fn validate_plist_value(
         };
     };
 
-    // 0. Strict top-level key allowlist (rejects Program, EnvironmentVariables, UserName,
-    // GroupName, RootDirectory, InetdCompatibility, StartCalendarInterval, WatchPaths,
-    // QueueDirectories, and any other unapproved launchd directives fail-closed).
+    // 0. Strict domain-specific top-level key allowlist (rejects Program, EnvironmentVariables,
+    // RootDirectory, InetdCompatibility, StartCalendarInterval, StartInterval, WatchPaths,
+    // QueueDirectories, and any unapproved launchd directives fail-closed; LaunchAgent also
+    // rejects UserName/GroupName, while SystemDaemon explicitly rejects LimitLoadToSessionType).
+    let allowlist = match domain {
+        LaunchdDomain::LaunchAgent => ALLOWED_TOP_LEVEL_KEYS,
+        LaunchdDomain::SystemDaemon => ALLOWED_DAEMON_TOP_LEVEL_KEYS,
+    };
     for key in dict.keys() {
-        if !ALLOWED_TOP_LEVEL_KEYS.contains(&key.as_str()) {
-            errors.push(format!("disallowed top-level plist key rejected: {key}"));
+        if !allowlist.contains(&key.as_str()) {
+            if domain == LaunchdDomain::SystemDaemon && key == "LimitLoadToSessionType" {
+                errors.push(
+                    "disallowed top-level plist key rejected: LimitLoadToSessionType (forbidden in SystemDaemon plist; blocks pre-login boot startup)".to_owned(),
+                );
+            } else {
+                errors.push(format!("disallowed top-level plist key rejected: {key}"));
+            }
         }
     }
 
@@ -852,6 +1116,36 @@ fn validate_plist_value(
             }
         }
         None => errors.push("missing string Label".to_owned()),
+    }
+
+    // 1b. SystemDaemon least-privilege principal & pre-login invariants
+    if domain == LaunchdDomain::SystemDaemon {
+        if !dict.contains_key("LimitLoadToSessionType") {
+            checks_passed.push("pre_login_no_session_type_limit".to_owned());
+        }
+        match dict.get("UserName") {
+            Some(Value::String(user)) => match validate_daemon_user(user) {
+                Ok(()) => checks_passed.push(format!("non_root_user:{user}")),
+                Err(err) => errors.push(err.to_string()),
+            },
+            Some(_) => errors.push("SystemDaemon UserName must be a string".to_owned()),
+            None => errors.push("SystemDaemon requires non-root string UserName".to_owned()),
+        }
+        if let Some(group_val) = dict.get("GroupName") {
+            match group_val.as_str() {
+                Some(group) => match validate_daemon_group(group) {
+                    Ok(()) => checks_passed.push(format!("non_privileged_group:{group}")),
+                    Err(err) => errors.push(err.to_string()),
+                },
+                None => errors.push("SystemDaemon GroupName must be a string".to_owned()),
+            }
+        }
+        if dict.get("RunAtLoad").and_then(Value::as_bool) == Some(true) {
+            checks_passed.push("run_at_load_enabled".to_owned());
+        } else {
+            errors
+                .push("SystemDaemon requires RunAtLoad=true for pre-login boot startup".to_owned());
+        }
     }
 
     // 2. Sockets.*.SockNodeName (every socket entry must be strictly loopback)
@@ -888,30 +1182,43 @@ fn validate_plist_value(
         errors.push("missing hardened Umask=63 (0o077)".to_owned());
     }
 
-    // 4. KeepAlive.SuccessfulExit == false
-    if dict
-        .get("KeepAlive")
-        .and_then(Value::as_object)
-        .and_then(|ka| ka.get("SuccessfulExit"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
-        checks_passed.push("crash_only_keepalive".to_owned());
-    } else {
-        errors.push("missing KeepAlive SuccessfulExit=false".to_owned());
+    // 4. KeepAlive (strict inner key allowlist: SuccessfulExit=false only)
+    match dict.get("KeepAlive").and_then(Value::as_object) {
+        Some(ka) => {
+            let mut ka_ok = true;
+            for k in ka.keys() {
+                if k != "SuccessfulExit" {
+                    errors.push(format!("disallowed KeepAlive key rejected: {k}"));
+                    ka_ok = false;
+                }
+            }
+            if ka.get("SuccessfulExit").and_then(Value::as_bool) != Some(false) {
+                errors.push("missing KeepAlive SuccessfulExit=false".to_owned());
+                ka_ok = false;
+            }
+            if ka_ok {
+                checks_passed.push("crash_only_keepalive".to_owned());
+            }
+        }
+        None => {
+            errors.push("missing KeepAlive SuccessfulExit=false".to_owned());
+        }
     }
 
-    // 5. ProgramArguments (non-empty string array, absolute argv[0], no control chars)
+    // 5. ProgramArguments (non-empty string array, safe absolute argv[0], no control chars)
     match dict.get("ProgramArguments").and_then(Value::as_array) {
         Some(args) if !args.is_empty() => {
             let mut args_ok = true;
             for (idx, item) in args.iter().enumerate() {
                 match item.as_str() {
                     Some(s) if !s.is_empty() && !contains_control_chars(s) => {
-                        if idx == 0 && !Path::new(s).is_absolute() {
-                            errors
-                                .push(format!("ProgramArguments[0] must be an absolute path: {s}"));
-                            args_ok = false;
+                        if idx == 0 {
+                            if let Err(err) =
+                                validate_safe_absolute_path("ProgramArguments[0]", Path::new(s))
+                            {
+                                errors.push(err.to_string());
+                                args_ok = false;
+                            }
                         }
                     }
                     _ => {
@@ -929,7 +1236,53 @@ fn validate_plist_value(
         _ => errors.push("missing or empty ProgramArguments array".to_owned()),
     }
 
+    // 6. StandardOutPath, StandardErrorPath, WorkingDirectory (if present: absolute safe paths)
+    for path_key in ["WorkingDirectory", "StandardOutPath", "StandardErrorPath"] {
+        if let Some(val) = dict.get(path_key) {
+            match val.as_str() {
+                Some(path_str) => {
+                    if let Err(err) = validate_safe_absolute_path(path_key, Path::new(path_str)) {
+                        errors.push(err.to_string());
+                    } else {
+                        checks_passed.push(format!("{path_key}_valid"));
+                    }
+                }
+                None => {
+                    errors.push(format!("{path_key} must be a string absolute path"));
+                }
+            }
+        }
+    }
+
+    // 7. ThrottleInterval (if present: integer in 1..=300)
+    if let Some(val) = dict.get("ThrottleInterval") {
+        match val.as_i64() {
+            Some(n) if (1..=300).contains(&n) => {
+                checks_passed.push(format!("throttle_interval_valid:{n}"));
+            }
+            _ => {
+                errors.push("ThrottleInterval must be an integer in 1..=300".to_owned());
+            }
+        }
+    }
+
+    // 8. ProcessType (if present: Background / Standard / Adaptive / Interactive)
+    if let Some(val) = dict.get("ProcessType") {
+        match val.as_str() {
+            Some(pt) if ALLOWED_PROCESS_TYPES.contains(&pt) => {
+                checks_passed.push(format!("process_type_valid:{pt}"));
+            }
+            _ => {
+                errors.push(
+                    "ProcessType must be one of Background, Standard, Adaptive, Interactive"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
     LaunchdValidationReport {
+        domain,
         label,
         plist_path: plist_path.display().to_string(),
         plutil_checked,
@@ -940,7 +1293,11 @@ fn validate_plist_value(
     }
 }
 
-fn validate_plist_bytes(bytes: &[u8], plist_path: &Path) -> Result<LaunchdValidationReport> {
+pub fn validate_plist_bytes_for_domain(
+    bytes: &[u8],
+    plist_path: &Path,
+    domain: LaunchdDomain,
+) -> Result<LaunchdValidationReport> {
     let mut checks_passed = Vec::new();
     let mut errors = Vec::new();
 
@@ -948,6 +1305,7 @@ fn validate_plist_bytes(bytes: &[u8], plist_path: &Path) -> Result<LaunchdValida
         errors
             .push("binary plist format (bplist) is rejected; UTF-8 XML plist required".to_owned());
         return Ok(LaunchdValidationReport {
+            domain,
             label: String::new(),
             plist_path: plist_path.display().to_string(),
             plutil_checked: false,
@@ -969,6 +1327,7 @@ fn validate_plist_bytes(bytes: &[u8], plist_path: &Path) -> Result<LaunchdValida
         Err(err) => {
             errors.push(err.to_string());
             return Ok(LaunchdValidationReport {
+                domain,
                 label: String::new(),
                 plist_path: plist_path.display().to_string(),
                 plutil_checked: false,
@@ -982,22 +1341,30 @@ fn validate_plist_bytes(bytes: &[u8], plist_path: &Path) -> Result<LaunchdValida
 
     #[cfg(target_os = "macos")]
     let (plutil_checked, plutil_ok) = if Path::new("/usr/bin/plutil").exists() {
+        let mut ok = true;
+        match lint_plist_bytes_via_plutil(bytes) {
+            Ok(()) => checks_passed.push("plutil_lint_ok".to_owned()),
+            Err(err) => {
+                errors.push(err.to_string());
+                ok = false;
+            }
+        }
         match convert_plist_bytes_via_plutil(bytes) {
             Ok(plutil_val) if plutil_val == xml_parsed => {
                 checks_passed.push("plutil_json_ok".to_owned());
-                (true, true)
             }
             Ok(_) => {
                 errors.push(
                     "plutil JSON conversion diverged from strict XML plist parser".to_owned(),
                 );
-                (true, false)
+                ok = false;
             }
             Err(err) => {
                 errors.push(err.to_string());
-                (true, false)
+                ok = false;
             }
         }
+        (true, ok)
     } else {
         (false, true)
     };
@@ -1008,6 +1375,7 @@ fn validate_plist_bytes(bytes: &[u8], plist_path: &Path) -> Result<LaunchdValida
     Ok(validate_plist_value(
         &xml_parsed,
         plist_path,
+        domain,
         plutil_checked,
         plutil_ok,
         checks_passed,
@@ -1015,12 +1383,36 @@ fn validate_plist_bytes(bytes: &[u8], plist_path: &Path) -> Result<LaunchdValida
     ))
 }
 
-/// Validate an existing launchd plist file using a single bounded `O_NOFOLLOW` read and
-/// structural plist parsing (`/usr/bin/plutil -convert json` on macOS, strict XML parser
-/// with comment stripping elsewhere).
-pub fn validate_plist_file(plist_path: &Path) -> Result<LaunchdValidationReport> {
+pub fn validate_plist_bytes(bytes: &[u8], plist_path: &Path) -> Result<LaunchdValidationReport> {
+    validate_plist_bytes_for_domain(bytes, plist_path, LaunchdDomain::LaunchAgent)
+}
+
+pub fn validate_daemon_plist_bytes(
+    bytes: &[u8],
+    plist_path: &Path,
+) -> Result<LaunchdValidationReport> {
+    validate_plist_bytes_for_domain(bytes, plist_path, LaunchdDomain::SystemDaemon)
+}
+
+/// Validate an existing launchd plist file against a specific domain using a single bounded
+/// `O_NOFOLLOW` read and structural plist parsing (`/usr/bin/plutil -lint` + `-convert json`
+/// on macOS, strict XML parser with comment stripping elsewhere).
+pub fn validate_plist_file_for_domain(
+    plist_path: &Path,
+    domain: LaunchdDomain,
+) -> Result<LaunchdValidationReport> {
     let bytes = read_regular_file_bounded(plist_path, MAX_PLIST_BYTES)?;
-    validate_plist_bytes(&bytes, plist_path)
+    validate_plist_bytes_for_domain(&bytes, plist_path, domain)
+}
+
+/// Validate an existing non-root LaunchAgent plist file.
+pub fn validate_plist_file(plist_path: &Path) -> Result<LaunchdValidationReport> {
+    validate_plist_file_for_domain(plist_path, LaunchdDomain::LaunchAgent)
+}
+
+/// Validate an existing least-privilege System LaunchDaemon plist file.
+pub fn validate_daemon_plist_file(plist_path: &Path) -> Result<LaunchdValidationReport> {
+    validate_plist_file_for_domain(plist_path, LaunchdDomain::SystemDaemon)
 }
 
 fn ensure_absent_or_regular_file(path: &Path) -> Result<bool> {
@@ -1055,7 +1447,8 @@ fn recreate_or_harden_rotated_log(path: &Path) -> Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    opts.mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     match opts.open(path) {
         Ok(mut fresh) => {
             #[cfg(unix)]
@@ -1067,7 +1460,7 @@ fn recreate_or_harden_rotated_log(path: &Path) -> Result<()> {
             let mut existing_opts = OpenOptions::new();
             existing_opts.read(true);
             #[cfg(unix)]
-            existing_opts.custom_flags(libc::O_NOFOLLOW);
+            existing_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             let existing = existing_opts.open(path).with_context(|| {
                 format!("open concurrently recreated log file {}", path.display())
             })?;
@@ -1170,11 +1563,13 @@ pub fn rotate_logs(
         fs::rename(&path, &first)
             .with_context(|| format!("rotate {} -> {}", path.display(), first.display()))?;
 
-        // Enforce 0600 on rotated .1 via O_NOFOLLOW + fchmod.
+        // Enforce 0600 on rotated .1 via O_NOFOLLOW | O_NONBLOCK + fchmod.
         #[cfg(unix)]
         {
             let mut ropts = OpenOptions::new();
-            ropts.read(true).custom_flags(libc::O_NOFOLLOW);
+            ropts
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             let rotated_fd = ropts
                 .open(&first)
                 .with_context(|| format!("open rotated log {}", first.display()))?;
@@ -1219,6 +1614,165 @@ pub fn user_launch_agent_path(label: &str) -> Result<PathBuf> {
         .join("Library")
         .join("LaunchAgents")
         .join(format!("{label}.plist")))
+}
+
+pub fn system_launch_daemon_path(label: &str) -> Result<PathBuf> {
+    validate_veil_label(label)?;
+    Ok(PathBuf::from("/Library")
+        .join("LaunchDaemons")
+        .join(format!("{label}.plist")))
+}
+
+/// Install or dry-run a least-privilege pre-login System LaunchDaemon
+/// (`/Library/LaunchDaemons/<label>.plist`, `launchctl bootstrap system`).
+///
+/// Defaults to dry-run (`apply = false`). Even when `apply = true`, refuses non-root execution
+/// fail-closed so tests and unprivileged callers never touch `/Library/LaunchDaemons` or the
+/// macOS `system` launchd domain.
+pub fn install_launch_daemon(source_plist: &Path, apply: bool) -> Result<LaunchdActionReport> {
+    let bytes = read_regular_file_bounded(source_plist, MAX_PLIST_BYTES)?;
+    let validation = validate_daemon_plist_bytes(&bytes, source_plist)?;
+    if !validation.valid {
+        return Err(anyhow!(
+            "refusing to install invalid SystemDaemon plist: {}",
+            validation.errors.join("; ")
+        ));
+    }
+    let dst = system_launch_daemon_path(&validation.label)?;
+    let commands = vec![
+        format!(
+            "sudo install -o root -g wheel -m 0644 {} {}",
+            source_plist.display(),
+            dst.display()
+        ),
+        format!("sudo /bin/launchctl bootstrap system {}", dst.display()),
+    ];
+    if !apply {
+        return Ok(LaunchdActionReport {
+            action: "install_system_daemon".to_owned(),
+            label: validation.label,
+            applied: false,
+            plist_path: dst.display().to_string(),
+            commands,
+            detail: "dry-run only (pass --apply as root on target macOS host to install and bootstrap SystemDaemon)"
+                .to_owned(),
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(anyhow!(
+            "launchctl bootstrap system is only supported on macOS"
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if current_uid() != 0 {
+            return Err(anyhow!(
+                "refusing SystemDaemon --apply without root privileges (uid=0); run dry-run without --apply"
+            ));
+        }
+        let daemons_dir = dst
+            .parent()
+            .ok_or_else(|| anyhow!("LaunchDaemon destination has no parent directory"))?;
+        let dir_meta = fs::symlink_metadata(daemons_dir)
+            .with_context(|| format!("stat LaunchDaemons directory {}", daemons_dir.display()))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(anyhow!(
+                "refusing symlink or non-directory {}",
+                daemons_dir.display()
+            ));
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dst) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(anyhow!(
+                    "refusing symlink or non-regular LaunchDaemon destination {}",
+                    dst.display()
+                ));
+            }
+        }
+        write_plist_atomic_with_owner(&dst, &bytes, Some((0, 0)))?;
+        let out = Command::new("/bin/launchctl")
+            .args(["bootstrap", "system", &dst.to_string_lossy()])
+            .output()
+            .context("execute /bin/launchctl bootstrap system")?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "launchctl bootstrap system failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(LaunchdActionReport {
+            action: "install_system_daemon".to_owned(),
+            label: validation.label,
+            applied: true,
+            plist_path: dst.display().to_string(),
+            commands,
+            detail: "SystemDaemon installed and bootstrapped in system domain".to_owned(),
+        })
+    }
+}
+
+/// Uninstall or dry-run a System LaunchDaemon (`launchctl bootout system/<label>` + plist removal).
+/// Defaults to dry-run (`apply = false`) and refuses non-root `--apply` fail-closed.
+pub fn uninstall_launch_daemon(label: &str, apply: bool) -> Result<LaunchdActionReport> {
+    validate_veil_label(label)?;
+    let dst = system_launch_daemon_path(label)?;
+    let target = format!("system/{label}");
+    let commands = vec![
+        format!("sudo /bin/launchctl bootout {target}"),
+        format!("sudo rm -f {}", dst.display()),
+    ];
+    if !apply {
+        return Ok(LaunchdActionReport {
+            action: "uninstall_system_daemon".to_owned(),
+            label: label.to_owned(),
+            applied: false,
+            plist_path: dst.display().to_string(),
+            commands,
+            detail: "dry-run only (pass --apply as root on target macOS host to bootout and remove SystemDaemon)"
+                .to_owned(),
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(anyhow!(
+            "launchctl bootout system is only supported on macOS"
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if current_uid() != 0 {
+            return Err(anyhow!(
+                "refusing SystemDaemon uninstall --apply without root privileges (uid=0); run dry-run without --apply"
+            ));
+        }
+        if let Some(daemons_dir) = dst.parent() {
+            if let Ok(meta) = fs::symlink_metadata(daemons_dir) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(anyhow!(
+                        "refusing symlink LaunchDaemons directory {}",
+                        daemons_dir.display()
+                    ));
+                }
+            }
+        }
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &target])
+            .output();
+        if let Ok(meta) = fs::symlink_metadata(&dst) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                fs::remove_file(&dst)?;
+            }
+        }
+        Ok(LaunchdActionReport {
+            action: "uninstall_system_daemon".to_owned(),
+            label: label.to_owned(),
+            applied: true,
+            plist_path: dst.display().to_string(),
+            commands,
+            detail: "SystemDaemon booted out and plist removed".to_owned(),
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -1399,6 +1953,25 @@ mod tests {
             handoff_socket: root.join("state/handoff.sock"),
             l2_alert_uds: Some(root.join("state/l2-alerts.sock")),
             throttle_interval_secs: 2,
+            run_as_user: None,
+            run_as_group: None,
+        }
+    }
+
+    fn sample_daemon_spec(root: &Path) -> LaunchdProfileSpec {
+        LaunchdProfileSpec {
+            role: LaunchdRole::SystemDaemon,
+            label: "com.veil.proxy.daemon".to_owned(),
+            binary_path: PathBuf::from("/usr/local/bin/veil-proxy"),
+            config_path: root.join("etc").join("veil-proxy.toml"),
+            state_dir: root.join("state"),
+            log_dir: root.join("logs"),
+            listen_addr: "127.0.0.1:18080".parse().unwrap(),
+            handoff_socket: root.join("state/handoff.sock"),
+            l2_alert_uds: Some(root.join("state/l2-alerts.sock")),
+            throttle_interval_secs: 2,
+            run_as_user: Some("_veilproxy".to_owned()),
+            run_as_group: Some("_veilproxy".to_owned()),
         }
     }
 
@@ -1427,8 +2000,15 @@ mod tests {
 
         // Also validate via fallback XML parser directly.
         let parsed = parse_xml_plist_to_json(&xml).unwrap();
-        let fallback_rep =
-            validate_plist_value(&parsed, &plist_path, false, true, Vec::new(), Vec::new());
+        let fallback_rep = validate_plist_value(
+            &parsed,
+            &plist_path,
+            LaunchdDomain::LaunchAgent,
+            false,
+            true,
+            Vec::new(),
+            Vec::new(),
+        );
         assert!(fallback_rep.valid, "{:?}", fallback_rep.errors);
 
         // Non-veil label must fail closed.
@@ -1515,6 +2095,7 @@ mod tests {
         let fallback_rep = validate_plist_value(
             &parsed_spoof,
             &spoofed_path,
+            LaunchdDomain::LaunchAgent,
             false,
             true,
             Vec::new(),
@@ -1747,5 +2328,506 @@ mod tests {
             assert!(rotate_logs(&log_dir, 1024, 3).is_err());
             assert_eq!(fs::read(&target).unwrap(), b"keep");
         }
+    }
+
+    #[test]
+    fn renders_and_validates_pre_login_system_daemon_plist_with_plutil_and_dry_run_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = sample_daemon_spec(tmp.path());
+        let xml = render_launchd_plist(&spec).unwrap();
+
+        // SystemDaemon must omit LimitLoadToSessionType and include least-privilege UserName/GroupName.
+        assert!(!xml.contains("LimitLoadToSessionType"));
+        assert!(xml.contains("<key>UserName</key><string>_veilproxy</string>"));
+        assert!(xml.contains("<key>GroupName</key><string>_veilproxy</string>"));
+        assert!(xml.contains("<key>Umask</key><integer>63</integer>"));
+        assert!(xml.contains("<key>RunAtLoad</key><true/>"));
+        assert!(xml.contains("<key>SuccessfulExit</key><false/>"));
+
+        let plist_path = tmp.path().join("com.veil.proxy.daemon.plist");
+        write_plist_atomic(&plist_path, xml.as_bytes()).unwrap();
+
+        let rep = validate_daemon_plist_file(&plist_path).unwrap();
+        assert!(
+            rep.valid,
+            "SystemDaemon plist should validate: {:?}",
+            rep.errors
+        );
+        assert_eq!(rep.domain, LaunchdDomain::SystemDaemon);
+        assert!(rep
+            .checks_passed
+            .iter()
+            .any(|c| c == "non_root_user:_veilproxy"));
+        assert!(rep
+            .checks_passed
+            .iter()
+            .any(|c| c == "non_privileged_group:_veilproxy"));
+        assert!(rep
+            .checks_passed
+            .iter()
+            .any(|c| c == "pre_login_no_session_type_limit"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(rep.plutil_checked);
+            assert!(rep.plutil_ok);
+            assert!(rep.checks_passed.iter().any(|c| c == "plutil_lint_ok"));
+            assert!(rep.checks_passed.iter().any(|c| c == "plutil_json_ok"));
+        }
+
+        // LaunchAgent validator MUST still reject UserName/GroupName (non-regression).
+        let agent_rep = validate_plist_file(&plist_path).unwrap();
+        assert!(
+            !agent_rep.valid,
+            "LaunchAgent validator must reject SystemDaemon plist with UserName/GroupName"
+        );
+        assert!(agent_rep.errors.iter().any(|e| e.contains("UserName")));
+        assert!(agent_rep.errors.iter().any(|e| e.contains("GroupName")));
+
+        // SystemDaemon without optional GroupName also validates cleanly.
+        let mut no_group = spec.clone();
+        no_group.run_as_group = None;
+        let xml_no_group = render_launchd_plist(&no_group).unwrap();
+        assert!(!xml_no_group.contains("GroupName"));
+        let rep_no_group =
+            validate_daemon_plist_bytes(xml_no_group.as_bytes(), &plist_path).unwrap();
+        assert!(
+            rep_no_group.valid,
+            "SystemDaemon without GroupName should validate: {:?}",
+            rep_no_group.errors
+        );
+
+        // Dry-run install/uninstall must never touch /Library/LaunchDaemons.
+        let dry_install = install_launch_daemon(&plist_path, false).unwrap();
+        assert!(!dry_install.applied);
+        assert_eq!(
+            dry_install.plist_path,
+            "/Library/LaunchDaemons/com.veil.proxy.daemon.plist"
+        );
+        assert!(dry_install
+            .commands
+            .iter()
+            .any(|c| c.contains("launchctl bootstrap system")));
+
+        let dry_uninstall = uninstall_launch_daemon("com.veil.proxy.daemon", false).unwrap();
+        assert!(!dry_uninstall.applied);
+        assert_eq!(
+            dry_uninstall.plist_path,
+            "/Library/LaunchDaemons/com.veil.proxy.daemon.plist"
+        );
+        assert!(dry_uninstall
+            .commands
+            .iter()
+            .any(|c| c.contains("launchctl bootout system/com.veil.proxy.daemon")));
+
+        // Non-root --apply must fail closed without touching /Library/LaunchDaemons.
+        #[cfg(unix)]
+        if current_uid() != 0 {
+            assert!(install_launch_daemon(&plist_path, true).is_err());
+            assert!(uninstall_launch_daemon("com.veil.proxy.daemon", true).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_privileged_users_groups_session_limits_and_dangerous_keys_for_system_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = sample_daemon_spec(tmp.path());
+
+        // 1. Spec-level rejections for SystemDaemon
+        let mut missing_user = spec.clone();
+        missing_user.run_as_user = None;
+        assert!(render_launchd_plist(&missing_user).is_err());
+
+        let too_long = "a".repeat(33);
+        for bad_user in [
+            "root",
+            "ROOT",
+            "Root",
+            "0",
+            "wheel",
+            "admin",
+            "",
+            "9svc",
+            "-svc",
+            "BadUpper",
+            "_veil\nproxy",
+            "_veil\0proxy",
+            "_veil proxy",
+            too_long.as_str(),
+        ] {
+            let mut s = spec.clone();
+            s.run_as_user = Some(bad_user.to_owned());
+            assert!(
+                render_launchd_plist(&s).is_err(),
+                "SystemDaemon user `{bad_user:?}` must be rejected"
+            );
+        }
+
+        for bad_group in [
+            "root",
+            "0",
+            "wheel",
+            "WHEEL",
+            "admin",
+            "",
+            "9grp",
+            "_grp\rname",
+            too_long.as_str(),
+        ] {
+            let mut s = spec.clone();
+            s.run_as_group = Some(bad_group.to_owned());
+            assert!(
+                render_launchd_plist(&s).is_err(),
+                "SystemDaemon group `{bad_group:?}` must be rejected"
+            );
+        }
+
+        // LaunchAgent roles (Hub / Agent) must reject run_as_user / run_as_group.
+        for role in [LaunchdRole::Hub, LaunchdRole::Agent] {
+            let mut agent_with_user = sample_spec(tmp.path());
+            agent_with_user.role = role;
+            agent_with_user.run_as_user = Some("_veilproxy".to_owned());
+            assert!(render_launchd_plist(&agent_with_user).is_err());
+
+            let mut agent_with_group = sample_spec(tmp.path());
+            agent_with_group.role = role;
+            agent_with_group.run_as_group = Some("_veilproxy".to_owned());
+            assert!(render_launchd_plist(&agent_with_group).is_err());
+        }
+
+        // 2. Validator-level rejections for SystemDaemon plist XML
+        let base_xml = render_launchd_plist(&spec).unwrap();
+        let dummy_path = tmp.path().join("daemon.plist");
+
+        // Forbidden top-level keys in SystemDaemon mode
+        for (key, snippet) in [
+            (
+                "LimitLoadToSessionType",
+                "  <key>LimitLoadToSessionType</key><string>Aqua</string>\n",
+            ),
+            (
+                "EnvironmentVariables",
+                "  <key>EnvironmentVariables</key><dict><key>FOO</key><string>bar</string></dict>\n",
+            ),
+            ("Program", "  <key>Program</key><string>/bin/sh</string>\n"),
+            (
+                "WatchPaths",
+                "  <key>WatchPaths</key><array><string>/tmp</string></array>\n",
+            ),
+            (
+                "StartInterval",
+                "  <key>StartInterval</key><integer>60</integer>\n",
+            ),
+        ] {
+            let injected = base_xml.replacen("<dict>\n", &format!("<dict>\n{snippet}"), 1);
+            let rep = validate_daemon_plist_bytes(injected.as_bytes(), &dummy_path).unwrap();
+            assert!(!rep.valid, "SystemDaemon must reject `{key}`");
+            assert!(
+                rep.errors.iter().any(|e| e.contains(key)),
+                "expected error mentioning `{key}`, got {:?}",
+                rep.errors
+            );
+        }
+
+        // Privileged UserName / GroupName directly in plist XML
+        for bad_user in ["root", "0", "wheel", "admin"] {
+            let mutated = base_xml.replacen(
+                "<key>UserName</key><string>_veilproxy</string>",
+                &format!("<key>UserName</key><string>{bad_user}</string>"),
+                1,
+            );
+            let rep = validate_daemon_plist_bytes(mutated.as_bytes(), &dummy_path).unwrap();
+            assert!(
+                !rep.valid,
+                "SystemDaemon validator must reject UserName={bad_user}"
+            );
+        }
+        for bad_group in ["root", "0", "wheel", "admin"] {
+            let mutated = base_xml.replacen(
+                "<key>GroupName</key><string>_veilproxy</string>",
+                &format!("<key>GroupName</key><string>{bad_group}</string>"),
+                1,
+            );
+            let rep = validate_daemon_plist_bytes(mutated.as_bytes(), &dummy_path).unwrap();
+            assert!(
+                !rep.valid,
+                "SystemDaemon validator must reject GroupName={bad_group}"
+            );
+        }
+
+        // Missing UserName in SystemDaemon plist
+        let no_user =
+            base_xml.replacen("  <key>UserName</key><string>_veilproxy</string>\n", "", 1);
+        let rep_no_user = validate_daemon_plist_bytes(no_user.as_bytes(), &dummy_path).unwrap();
+        assert!(
+            !rep_no_user.valid,
+            "SystemDaemon without UserName must fail closed"
+        );
+
+        // RunAtLoad=false in SystemDaemon plist
+        let no_run_at_load = base_xml.replacen(
+            "<key>RunAtLoad</key><true/>",
+            "<key>RunAtLoad</key><false/>",
+            1,
+        );
+        let rep_ral = validate_daemon_plist_bytes(no_run_at_load.as_bytes(), &dummy_path).unwrap();
+        assert!(
+            !rep_ral.valid,
+            "SystemDaemon with RunAtLoad=false must fail closed"
+        );
+
+        // Non-loopback socket in SystemDaemon plist
+        let non_loopback = base_xml.replacen(
+            "<key>SockNodeName</key><string>127.0.0.1</string>",
+            "<key>SockNodeName</key><string>0.0.0.0</string>",
+            1,
+        );
+        let rep_nl = validate_daemon_plist_bytes(non_loopback.as_bytes(), &dummy_path).unwrap();
+        assert!(
+            !rep_nl.valid,
+            "SystemDaemon with non-loopback socket must fail closed"
+        );
+
+        // LaunchAgent plist (contains LimitLoadToSessionType and no UserName) must fail SystemDaemon validation
+        let agent_xml = render_launchd_plist(&sample_spec(tmp.path())).unwrap();
+        let cross_rep = validate_daemon_plist_bytes(agent_xml.as_bytes(), &dummy_path).unwrap();
+        assert!(
+            !cross_rep.valid,
+            "LaunchAgent plist must fail SystemDaemon validation"
+        );
+    }
+
+    #[test]
+    fn validates_socket_allowlist_family_match_paths_throttle_process_type_and_keepalive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dummy_path = tmp.path().join("check.plist");
+
+        let agent_xml = render_launchd_plist(&sample_spec(tmp.path())).unwrap();
+        let daemon_xml = render_launchd_plist(&sample_daemon_spec(tmp.path())).unwrap();
+
+        let domains = [
+            (LaunchdDomain::LaunchAgent, agent_xml.as_str()),
+            (LaunchdDomain::SystemDaemon, daemon_xml.as_str()),
+        ];
+
+        for (domain, base_xml) in domains {
+            // 1. Disallowed inner socket keys: Bonjour, MulticastGroup, SockPassive, unknown key
+            for (bad_key, snippet) in [
+                ("Bonjour", "      <key>Bonjour</key><true/>\n"),
+                (
+                    "MulticastGroup",
+                    "      <key>MulticastGroup</key><string>224.0.0.1</string>\n",
+                ),
+                ("SockPassive", "      <key>SockPassive</key><false/>\n"),
+                (
+                    "UnknownSockOpt",
+                    "      <key>UnknownSockOpt</key><string>1</string>\n",
+                ),
+            ] {
+                let mutated = base_xml.replacen(
+                    "      <key>SockType</key><string>stream</string>\n",
+                    &format!("      <key>SockType</key><string>stream</string>\n{snippet}"),
+                    1,
+                );
+                let rep = validate_plist_bytes_for_domain(mutated.as_bytes(), &dummy_path, domain)
+                    .unwrap();
+                assert!(
+                    !rep.valid,
+                    "{domain:?}: socket key {bad_key} must be rejected"
+                );
+                assert!(
+                    rep.errors.iter().any(|e| e.contains(bad_key)),
+                    "{domain:?}: expected error mentioning {bad_key}, got {:?}",
+                    rep.errors
+                );
+            }
+
+            // 2. Mismatched SockFamily (IPv6 with 127.0.0.1, IPv4 with ::1) and invalid SockType
+            let v6_on_v4 = base_xml.replacen(
+                "<key>SockFamily</key><string>IPv4</string>",
+                "<key>SockFamily</key><string>IPv6</string>",
+                1,
+            );
+            let rep =
+                validate_plist_bytes_for_domain(v6_on_v4.as_bytes(), &dummy_path, domain).unwrap();
+            assert!(
+                !rep.valid,
+                "{domain:?}: SockFamily=IPv6 with 127.0.0.1 must be rejected"
+            );
+            assert!(rep.errors.iter().any(|e| e.contains("SockFamily")));
+
+            let v4_on_v6 = base_xml.replacen(
+                "<key>SockNodeName</key><string>127.0.0.1</string>",
+                "<key>SockNodeName</key><string>::1</string>",
+                1,
+            );
+            let rep =
+                validate_plist_bytes_for_domain(v4_on_v6.as_bytes(), &dummy_path, domain).unwrap();
+            assert!(
+                !rep.valid,
+                "{domain:?}: SockFamily=IPv4 with ::1 must be rejected"
+            );
+
+            let valid_v6 = v4_on_v6.replacen(
+                "<key>SockFamily</key><string>IPv4</string>",
+                "<key>SockFamily</key><string>IPv6</string>",
+                1,
+            );
+            let rep =
+                validate_plist_bytes_for_domain(valid_v6.as_bytes(), &dummy_path, domain).unwrap();
+            assert!(
+                rep.valid,
+                "{domain:?}: matching SockFamily=IPv6 with ::1 must pass: {:?}",
+                rep.errors
+            );
+
+            let bad_sock_type = base_xml.replacen(
+                "<key>SockType</key><string>stream</string>",
+                "<key>SockType</key><string>dgram</string>",
+                1,
+            );
+            let rep =
+                validate_plist_bytes_for_domain(bad_sock_type.as_bytes(), &dummy_path, domain)
+                    .unwrap();
+            assert!(!rep.valid, "{domain:?}: SockType=dgram must be rejected");
+
+            // 3. Path traversal `..` and relative paths in StandardOutPath, StandardErrorPath, WorkingDirectory
+            for key in ["StandardOutPath", "StandardErrorPath", "WorkingDirectory"] {
+                let needle = format!("<key>{key}</key><string>");
+                let start = base_xml.find(&needle).unwrap();
+                let val_start = start + needle.len();
+                let val_end = base_xml[val_start..].find("</string>").unwrap() + val_start;
+                for bad_path in ["/var/log/veil/../../etc/passwd", "relative/path.log"] {
+                    let mut mutated = String::new();
+                    mutated.push_str(&base_xml[..val_start]);
+                    mutated.push_str(bad_path);
+                    mutated.push_str(&base_xml[val_end..]);
+                    let rep =
+                        validate_plist_bytes_for_domain(mutated.as_bytes(), &dummy_path, domain)
+                            .unwrap();
+                    assert!(
+                        !rep.valid,
+                        "{domain:?}: {key}={bad_path:?} must be rejected"
+                    );
+                }
+            }
+
+            // 4. Invalid ThrottleInterval (0, -1, 301, string)
+            for bad_throttle in [
+                "<integer>0</integer>",
+                "<integer>-1</integer>",
+                "<integer>301</integer>",
+                "<string>10</string>",
+            ] {
+                let mutated = base_xml.replacen(
+                    "<key>ThrottleInterval</key><integer>2</integer>",
+                    &format!("<key>ThrottleInterval</key>{bad_throttle}"),
+                    1,
+                );
+                let rep = validate_plist_bytes_for_domain(mutated.as_bytes(), &dummy_path, domain)
+                    .unwrap();
+                assert!(
+                    !rep.valid,
+                    "{domain:?}: ThrottleInterval={bad_throttle} must be rejected"
+                );
+            }
+
+            // 5. Invalid ProcessType
+            let bad_pt = base_xml.replacen(
+                "<key>ProcessType</key><string>Background</string>",
+                "<key>ProcessType</key><string>Realtime</string>",
+                1,
+            );
+            let rep =
+                validate_plist_bytes_for_domain(bad_pt.as_bytes(), &dummy_path, domain).unwrap();
+            assert!(
+                !rep.valid,
+                "{domain:?}: ProcessType=Realtime must be rejected"
+            );
+
+            // 6. Disallowed inner KeepAlive keys
+            let bad_ka = base_xml.replacen(
+                "    <key>SuccessfulExit</key><false/>\n",
+                "    <key>SuccessfulExit</key><false/>\n    <key>NetworkState</key><true/>\n",
+                1,
+            );
+            let rep =
+                validate_plist_bytes_for_domain(bad_ka.as_bytes(), &dummy_path, domain).unwrap();
+            assert!(
+                !rep.valid,
+                "{domain:?}: unknown KeepAlive key NetworkState must be rejected"
+            );
+            assert!(rep.errors.iter().any(|e| e.contains("NetworkState")));
+        }
+
+        // Spec-level path traversal check as well.
+        let mut traversal_spec = sample_spec(tmp.path());
+        traversal_spec.log_dir = PathBuf::from("/var/log/veil/../escape");
+        assert!(validate_spec(&traversal_spec).is_err());
+    }
+
+    #[test]
+    fn rejects_xml_doctype_internal_dtd_subset_and_entity_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dummy_path = tmp.path().join("xxe.plist");
+
+        let xxe_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist [<!ENTITY xxe "evil">]>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.veil.proxy.hub</string>
+</dict>
+</plist>
+"#;
+        assert!(
+            parse_xml_plist_to_json(xxe_xml).is_err(),
+            "XmlPlistParser must reject internal DTD subset with <!ENTITY"
+        );
+        let agent_rep = validate_plist_bytes(xxe_xml.as_bytes(), &dummy_path).unwrap();
+        assert!(
+            !agent_rep.valid,
+            "LaunchAgent validator must reject XXE DOCTYPE"
+        );
+        let daemon_rep = validate_daemon_plist_bytes(xxe_xml.as_bytes(), &dummy_path).unwrap();
+        assert!(
+            !daemon_rep.valid,
+            "SystemDaemon validator must reject XXE DOCTYPE"
+        );
+
+        let empty_subset_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist [ ]>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.veil.proxy.hub</string>
+</dict>
+</plist>
+"#;
+        assert!(
+            parse_xml_plist_to_json(empty_subset_xml).is_err(),
+            "XmlPlistParser must reject empty internal DTD subset `[ ]`"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_plist_atomic_with_owner_sets_ownership_and_read_rejects_fifo() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("com.veil.proxy.owner.plist");
+        let uid = current_uid();
+        let gid = unsafe { libc::getegid() };
+        write_plist_atomic_with_owner(&dst, b"<plist/>", Some((uid, gid))).unwrap();
+        let meta = fs::symlink_metadata(&dst).unwrap();
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.gid(), gid);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+
+        // FIFO must be rejected fail-closed immediately without blocking.
+        let fifo_path = tmp.path().join("evil.plist");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        assert!(read_regular_file_bounded(&fifo_path, MAX_PLIST_BYTES).is_err());
+        assert!(validate_plist_file(&fifo_path).is_err());
     }
 }
