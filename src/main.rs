@@ -978,9 +978,24 @@ async fn main() -> Result<()> {
             duration_secs,
             report_out,
         } => {
+            // Register signal handlers BEFORE announcing readiness so early SIGTERM/SIGINT
+            // always flushes the atomic JSON report before exiting cleanly with status 0.
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let sink = IndependentHttpSink::spawn_at(listen).await?;
             eprintln!("HTTP_SINK_ORACLE_READY addr={}", sink.addr);
-            tokio::time::sleep(Duration::from_secs(duration_secs)).await;
+            #[cfg(unix)]
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(duration_secs)) => {}
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            #[cfg(not(unix))]
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(duration_secs)) => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
             let obs = sink.snapshot();
             let total_bytes: usize = obs.iter().map(|o| o.body_bytes).sum();
             let rep = serde_json::json!({
@@ -989,7 +1004,9 @@ async fn main() -> Result<()> {
                 "total_bytes_received": total_bytes,
                 "observations": obs,
             });
-            fs::write(&report_out, serde_json::to_string_pretty(&rep)?)?;
+            let mut report_bytes = serde_json::to_vec_pretty(&rep)?;
+            report_bytes.push(b'\n');
+            write_private_file_atomic(&report_out, &report_bytes, "report-out")?;
             sink.shutdown().await;
         }
         Commands::Init {
@@ -1623,6 +1640,10 @@ fn unique_ready_tmp_suffix() -> String {
 }
 
 fn write_ready_file_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_file_atomic(dst, bytes, "ready-file")
+}
+
+fn write_private_file_atomic(dst: &Path, bytes: &[u8], label: &str) -> Result<()> {
     let parent = dst
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1631,29 +1652,29 @@ fn write_ready_file_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(anyhow!(
-                    "refusing symlink or non-directory ready-file parent {}",
+                    "refusing symlink or non-directory {label} parent {}",
                     parent.display()
                 ));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(parent)
-                .with_context(|| format!("create ready-file parent {}", parent.display()))?;
+                .with_context(|| format!("create {label} parent {}", parent.display()))?;
         }
         Err(e) => return Err(e.into()),
     }
     let parent_meta = fs::symlink_metadata(parent)
-        .with_context(|| format!("stat ready-file parent {}", parent.display()))?;
+        .with_context(|| format!("stat {label} parent {}", parent.display()))?;
     if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
         return Err(anyhow!(
-            "refusing symlink or non-directory ready-file parent {}",
+            "refusing symlink or non-directory {label} parent {}",
             parent.display()
         ));
     }
     if let Ok(meta) = fs::symlink_metadata(dst) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(anyhow!(
-                "refusing to overwrite symlink or non-regular ready file {}",
+                "refusing to overwrite symlink or non-regular {label} {}",
                 dst.display()
             ));
         }
@@ -1661,7 +1682,7 @@ fn write_ready_file_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
     let name = dst
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow!("invalid ready-file name {}", dst.display()))?;
+        .ok_or_else(|| anyhow!("invalid {label} name {}", dst.display()))?;
     let tmp_path = parent.join(format!(".{name}.{}.tmp", unique_ready_tmp_suffix()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1670,7 +1691,7 @@ fn write_ready_file_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut tmp = opts
         .open(&tmp_path)
-        .with_context(|| format!("create temporary ready file {}", tmp_path.display()))?;
+        .with_context(|| format!("create temporary {label} {}", tmp_path.display()))?;
     let write_res = (|| -> Result<()> {
         #[cfg(unix)]
         tmp.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -1685,7 +1706,7 @@ fn write_ready_file_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
     }
     if let Err(err) = fs::rename(&tmp_path, dst) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("atomic rename ready file {}", dst.display()));
+        return Err(err).with_context(|| format!("atomic rename {label} {}", dst.display()));
     }
     #[cfg(unix)]
     if let Ok(dir_fd) = OpenOptions::new()

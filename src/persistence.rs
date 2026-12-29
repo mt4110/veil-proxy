@@ -67,21 +67,41 @@ fn default_max_wal_entries() -> usize {
     4096
 }
 
+/// Tight cross-request cap for context-verified binary artifacts per `(workload_id, destination)`.
+/// Calibrated just above the 520 distinct verified artifacts emitted when all 8 developer/home
+/// categories (Git, Cargo, npm, OCI `sha256:`, SSH `ed25519`/`known_hosts`, small PNG) share a
+/// single upstream in `lv64_real_workload_fp_calibration` (+4.6% margin). Single-purpose upstreams
+/// can configure stricter caps via `BudgetPolicy`.
 fn default_persistent_max_exempt_artifacts() -> u64 {
-    512
+    544
 }
 
+/// Tight cross-request byte cap for context-verified binary artifacts per `(workload_id, destination)`
+/// (calibrated just above the 31,440 encoded bytes emitted across all 8 combined `lv64` categories).
 fn default_persistent_max_exempt_artifact_bytes() -> u64 {
     32 * 1024
+}
+
+/// Bounded cross-request cap for exempted RFC 4122 UUIDs / Crockford ULIDs per
+/// `(workload_id, destination)`. Calibrated cleanly above the 1,050-request `lv28` business
+/// corpus (1,050 UUIDs) and 340-request `lv64` corpus (220 UUID/ULIDs) while guaranteeing that
+/// packing ciphertext UUIDs/ULIDs across requests exhausts the quota and trips persistent lock.
+fn default_persistent_max_exempt_uuids() -> u64 {
+    1200
+}
+
+fn default_persistent_max_exempt_uuid_bytes() -> u64 {
+    44 * 1024
 }
 
 /// Disk durability policy for WAL writes.
 ///
 /// - `RiskImmediate` (default): immediately calls `sync_data()` on every taint record,
-///   compaction snapshot, and any egress request that consumes covert-channel entropy/chunks
-///   or trips a budget lock. Pure zero-entropy benign egress flushes to the OS page cache
-///   immediately (survives `SIGKILL` / process crash) and batches physical `sync_data()` every
-///   64 entries and on `Drop`, eliminating ~50-60ms per-request `fdatasync` stalls on normal traffic.
+///   compaction snapshot, and any egress request that consumes covert-channel entropy/chunks,
+///   exempted artifact/UUID quotas, or trips a budget lock. Pure zero-entropy/zero-exemption
+///   benign egress flushes to the OS page cache immediately (survives `SIGKILL` / process crash)
+///   and batches physical `sync_data()` every 64 entries and on `Drop`, eliminating ~50-60ms
+///   per-request `fdatasync` stalls on normal traffic.
 /// - `Strict`: calls `sync_data()` synchronously on every single WAL append.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +131,14 @@ pub struct BudgetPolicy {
     /// sessions per `(workload_id, destination)` before excess artifacts count as covert entropy.
     #[serde(default = "default_persistent_max_exempt_artifact_bytes")]
     pub persistent_max_exempt_artifact_bytes: u64,
+    /// Maximum cumulative exempted RFC 4122 UUIDs / Crockford ULIDs allowed across ALL sessions
+    /// per `(workload_id, destination)` before excess UUIDs/ULIDs count as full covert entropy.
+    #[serde(default = "default_persistent_max_exempt_uuids")]
+    pub persistent_max_exempt_uuids: u64,
+    /// Maximum cumulative exempted UUID/ULID bytes allowed across ALL sessions per
+    /// `(workload_id, destination)` before excess UUIDs/ULIDs count as full covert entropy.
+    #[serde(default = "default_persistent_max_exempt_uuid_bytes")]
+    pub persistent_max_exempt_uuid_bytes: u64,
     /// Whether to persist sliding-window fragments across restarts for split reconstruction.
     pub persist_window_fragments: bool,
     /// Automatic atomic WAL compaction threshold (`0` disables compaction).
@@ -131,6 +159,8 @@ impl Default for BudgetPolicy {
             persistent_max_chunks: 5,
             persistent_max_exempt_artifacts: default_persistent_max_exempt_artifacts(),
             persistent_max_exempt_artifact_bytes: default_persistent_max_exempt_artifact_bytes(),
+            persistent_max_exempt_uuids: default_persistent_max_exempt_uuids(),
+            persistent_max_exempt_uuid_bytes: default_persistent_max_exempt_uuid_bytes(),
             persist_window_fragments: true,
             max_wal_entries: default_max_wal_entries(),
             wal_sync_mode: WalSyncMode::RiskImmediate,
@@ -150,6 +180,10 @@ pub struct BudgetSnapshot {
     pub persistent_exempt_artifacts: u64,
     #[serde(default)]
     pub persistent_exempt_artifact_bytes: u64,
+    #[serde(default)]
+    pub persistent_exempt_uuids: u64,
+    #[serde(default)]
+    pub persistent_exempt_uuid_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +197,10 @@ struct CompactedDestinationState {
     persistent_exempt_artifacts: u64,
     #[serde(default)]
     persistent_exempt_artifact_bytes: u64,
+    #[serde(default)]
+    persistent_exempt_uuids: u64,
+    #[serde(default)]
+    persistent_exempt_uuid_bytes: u64,
     persistent_locked: bool,
     burst_events: Vec<(u64, u64)>,
     window: Vec<String>,
@@ -183,6 +221,10 @@ enum WalOp {
         exempt_artifacts: u64,
         #[serde(default)]
         exempt_artifact_bytes: u64,
+        #[serde(default)]
+        exempt_uuids: u64,
+        #[serde(default)]
+        exempt_uuid_bytes: u64,
         fragments: Vec<String>,
     },
     CompactionSnapshot {
@@ -208,6 +250,8 @@ struct DestinationState {
     persistent_chunks: u64,
     persistent_exempt_artifacts: u64,
     persistent_exempt_artifact_bytes: u64,
+    persistent_exempt_uuids: u64,
+    persistent_exempt_uuid_bytes: u64,
     persistent_locked: bool,
     burst_events: VecDeque<(u64, u64)>, // (timestamp_ms, entropy_bits)
     window: VecDeque<String>,
@@ -253,6 +297,8 @@ impl DestinationState {
             burst_entropy_bits: burst_bits,
             persistent_exempt_artifacts: self.persistent_exempt_artifacts,
             persistent_exempt_artifact_bytes: self.persistent_exempt_artifact_bytes,
+            persistent_exempt_uuids: self.persistent_exempt_uuids,
+            persistent_exempt_uuid_bytes: self.persistent_exempt_uuid_bytes,
         }
     }
 }
@@ -729,6 +775,8 @@ impl PersistentStateStore {
                         persistent_chunks: d.persistent_chunks,
                         persistent_exempt_artifacts: d.persistent_exempt_artifacts,
                         persistent_exempt_artifact_bytes: d.persistent_exempt_artifact_bytes,
+                        persistent_exempt_uuids: d.persistent_exempt_uuids,
+                        persistent_exempt_uuid_bytes: d.persistent_exempt_uuid_bytes,
                         persistent_locked: d.persistent_locked,
                         burst_events: d.burst_events.iter().copied().collect(),
                         window: d.window.iter().cloned().collect(),
@@ -848,6 +896,32 @@ impl PersistentStateStore {
         (rem_count, rem_bytes)
     }
 
+    /// Returns remaining cross-session persistent UUID/ULID exemption slots `(count, bytes)`
+    /// for `(workload_id, destination)`.
+    pub fn remaining_exempt_uuid_budget(
+        &self,
+        workload_id: &str,
+        destination: &str,
+    ) -> (usize, usize) {
+        let key = dest_key(workload_id, destination);
+        let (used_count, used_bytes) = self
+            .destinations
+            .get(&key)
+            .map(|d| (d.persistent_exempt_uuids, d.persistent_exempt_uuid_bytes))
+            .unwrap_or((0, 0));
+        let rem_count = self
+            .policy
+            .persistent_max_exempt_uuids
+            .saturating_sub(used_count)
+            .min(usize::MAX as u64) as usize;
+        let rem_bytes = self
+            .policy
+            .persistent_max_exempt_uuid_bytes
+            .saturating_sub(used_bytes)
+            .min(usize::MAX as u64) as usize;
+        (rem_count, rem_bytes)
+    }
+
     /// Check whether adding this request's covert entropy/chunks would exceed either
     /// the short-term burst budget or the cross-session persistent budget.
     #[allow(clippy::too_many_arguments)]
@@ -861,13 +935,15 @@ impl PersistentStateStore {
         high_entropy_bits: u64,
         fragments: &[String],
     ) -> Result<(Result<(), String>, BudgetSnapshot)> {
-        self.evaluate_and_charge_budget_with_artifacts(
+        self.evaluate_and_charge_budget_with_exemptions(
             workload_id,
             destination,
             now_ms,
             raw_bytes,
             high_entropy_bytes,
             high_entropy_bits,
+            0,
+            0,
             0,
             0,
             fragments,
@@ -886,6 +962,37 @@ impl PersistentStateStore {
         high_entropy_bits: u64,
         exempt_artifacts: u64,
         exempt_artifact_bytes: u64,
+        fragments: &[String],
+    ) -> Result<(Result<(), String>, BudgetSnapshot)> {
+        self.evaluate_and_charge_budget_with_exemptions(
+            workload_id,
+            destination,
+            now_ms,
+            raw_bytes,
+            high_entropy_bytes,
+            high_entropy_bits,
+            exempt_artifacts,
+            exempt_artifact_bytes,
+            0,
+            0,
+            fragments,
+        )
+    }
+
+    /// Check and charge covert entropy/chunks plus exempted artifact and UUID/ULID quotas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_and_charge_budget_with_exemptions(
+        &mut self,
+        workload_id: &str,
+        destination: &str,
+        now_ms: u64,
+        raw_bytes: u64,
+        high_entropy_bytes: u64,
+        high_entropy_bits: u64,
+        exempt_artifacts: u64,
+        exempt_artifact_bytes: u64,
+        exempt_uuids: u64,
+        exempt_uuid_bytes: u64,
         fragments: &[String],
     ) -> Result<(Result<(), String>, BudgetSnapshot)> {
         let key = dest_key(workload_id, destination);
@@ -950,6 +1057,10 @@ impl PersistentStateStore {
             let next_p_artifact_bytes = st
                 .persistent_exempt_artifact_bytes
                 .saturating_add(exempt_artifact_bytes);
+            let next_p_uuids = st.persistent_exempt_uuids.saturating_add(exempt_uuids);
+            let next_p_uuid_bytes = st
+                .persistent_exempt_uuid_bytes
+                .saturating_add(exempt_uuid_bytes);
 
             let snap = BudgetSnapshot {
                 total_requests: st.total_requests + 1,
@@ -960,6 +1071,8 @@ impl PersistentStateStore {
                 burst_entropy_bits: next_burst,
                 persistent_exempt_artifacts: next_p_artifacts,
                 persistent_exempt_artifact_bytes: next_p_artifact_bytes,
+                persistent_exempt_uuids: next_p_uuids,
+                persistent_exempt_uuid_bytes: next_p_uuid_bytes,
             };
             (violation, snap)
         };
@@ -980,6 +1093,8 @@ impl PersistentStateStore {
             chunk_count,
             exempt_artifacts,
             exempt_artifact_bytes,
+            exempt_uuids,
+            exempt_uuid_bytes,
             fragments: persisted_frags,
         };
         self.append_op(op)?;
@@ -1031,11 +1146,19 @@ impl PersistentStateStore {
                     high_entropy_bytes,
                     high_entropy_bits,
                     chunk_count,
+                    exempt_artifacts,
+                    exempt_artifact_bytes,
+                    exempt_uuids,
+                    exempt_uuid_bytes,
                     ..
                 } => {
                     *high_entropy_bytes > 0
                         || *high_entropy_bits > 0
                         || *chunk_count > 0
+                        || *exempt_artifacts > 0
+                        || *exempt_artifact_bytes > 0
+                        || *exempt_uuids > 0
+                        || *exempt_uuid_bytes > 0
                         || next_seq.is_multiple_of(64)
                 }
             },
@@ -1106,6 +1229,8 @@ fn apply_op(
                     persistent_chunks: c.persistent_chunks,
                     persistent_exempt_artifacts: c.persistent_exempt_artifacts,
                     persistent_exempt_artifact_bytes: c.persistent_exempt_artifact_bytes,
+                    persistent_exempt_uuids: c.persistent_exempt_uuids,
+                    persistent_exempt_uuid_bytes: c.persistent_exempt_uuid_bytes,
                     persistent_locked: lock_step.next_locked,
                     burst_events: c.burst_events.iter().copied().collect(),
                     window: VecDeque::new(),
@@ -1129,6 +1254,8 @@ fn apply_op(
             chunk_count,
             exempt_artifacts,
             exempt_artifact_bytes,
+            exempt_uuids,
+            exempt_uuid_bytes,
             fragments,
         } => {
             let st = dests.entry(key.clone()).or_default();
@@ -1147,6 +1274,10 @@ fn apply_op(
             st.persistent_exempt_artifact_bytes = st
                 .persistent_exempt_artifact_bytes
                 .saturating_add(*exempt_artifact_bytes);
+            st.persistent_exempt_uuids = st.persistent_exempt_uuids.saturating_add(*exempt_uuids);
+            st.persistent_exempt_uuid_bytes = st
+                .persistent_exempt_uuid_bytes
+                .saturating_add(*exempt_uuid_bytes);
             let lock_step = wal_step_persistent_lock(
                 st.persistent_locked,
                 *high_entropy_bytes,

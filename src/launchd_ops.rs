@@ -1653,6 +1653,14 @@ pub fn system_launch_daemon_path(label: &str) -> Result<PathBuf> {
 /// fail-closed so tests and unprivileged callers never touch `/Library/LaunchDaemons` or the
 /// macOS `system` launchd domain.
 pub fn install_launch_daemon(source_plist: &Path, apply: bool) -> Result<LaunchdActionReport> {
+    let source_str = source_plist
+        .to_str()
+        .ok_or_else(|| anyhow!("source_plist must be valid UTF-8"))?;
+    if contains_control_chars(source_str) {
+        return Err(anyhow!(
+            "source_plist contains forbidden control characters"
+        ));
+    }
     let bytes = read_regular_file_bounded(source_plist, MAX_PLIST_BYTES)?;
     let validation = validate_daemon_plist_bytes(&bytes, source_plist)?;
     if !validation.valid {
@@ -1662,13 +1670,14 @@ pub fn install_launch_daemon(source_plist: &Path, apply: bool) -> Result<Launchd
         ));
     }
     let dst = system_launch_daemon_path(&validation.label)?;
+    let dst_str = dst
+        .to_str()
+        .ok_or_else(|| anyhow!("LaunchDaemon destination path must be valid UTF-8"))?;
+    let src_q = shell_single_quote(source_str);
+    let dst_q = shell_single_quote(dst_str);
     let commands = vec![
-        format!(
-            "sudo install -o root -g wheel -m 0644 {} {}",
-            source_plist.display(),
-            dst.display()
-        ),
-        format!("sudo /bin/launchctl bootstrap system {}", dst.display()),
+        format!("sudo install -o root -g wheel -m 0644 {src_q} {dst_q}"),
+        format!("sudo /bin/launchctl bootstrap system {dst_q}"),
     ];
     if !apply {
         return Ok(LaunchdActionReport {
@@ -1807,6 +1816,14 @@ fn current_uid() -> u32 {
 /// Reads and validates the source plist from a single bounded `O_NOFOLLOW` descriptor before
 /// atomically installing the exact validated bytes.
 pub fn install_launch_agent(source_plist: &Path, apply: bool) -> Result<LaunchdActionReport> {
+    let source_str = source_plist
+        .to_str()
+        .ok_or_else(|| anyhow!("source_plist must be valid UTF-8"))?;
+    if contains_control_chars(source_str) {
+        return Err(anyhow!(
+            "source_plist contains forbidden control characters"
+        ));
+    }
     let bytes = read_regular_file_bounded(source_plist, MAX_PLIST_BYTES)?;
     let validation = validate_plist_bytes(&bytes, source_plist)?;
     if !validation.valid {
@@ -1816,18 +1833,24 @@ pub fn install_launch_agent(source_plist: &Path, apply: bool) -> Result<LaunchdA
         ));
     }
     let dst = user_launch_agent_path(&validation.label)?;
+    let dst_str = dst
+        .to_str()
+        .ok_or_else(|| anyhow!("LaunchAgent destination path must be valid UTF-8"))?;
+    if contains_control_chars(dst_str) {
+        return Err(anyhow!(
+            "LaunchAgent destination path contains forbidden control characters"
+        ));
+    }
     #[cfg(unix)]
     let domain = format!("gui/{}", current_uid());
     #[cfg(not(unix))]
     let domain = "gui/0".to_owned();
 
+    let src_q = shell_single_quote(source_str);
+    let dst_q = shell_single_quote(dst_str);
     let commands = vec![
-        format!(
-            "install -m 0644 {} {}",
-            source_plist.display(),
-            dst.display()
-        ),
-        format!("/bin/launchctl bootstrap {domain} {}", dst.display()),
+        format!("install -m 0644 {src_q} {dst_q}"),
+        format!("/bin/launchctl bootstrap {domain} {dst_q}"),
     ];
     if !apply {
         return Ok(LaunchdActionReport {
@@ -2153,11 +2176,19 @@ fn shell_single_quote(s: &str) -> String {
 }
 
 fn is_forbidden_system_pack_path(path: &Path) -> bool {
-    const FORBIDDEN_PREFIXES: &[&str] =
-        &["/Library/LaunchDaemons", "/System", "/private/etc", "/etc"];
-    FORBIDDEN_PREFIXES
+    // ASCII-lowercased prefix check defends against case-insensitive APFS volumes
+    // (e.g. `/LIBRARY/LAUNCHDAEMONS`, `/library/launchagents`, `/SYSTEM`, `/PRIVATE/ETC`).
+    const FORBIDDEN_PREFIXES_LOWER: &[&str] = &[
+        "/library/launchdaemons",
+        "/library/launchagents",
+        "/system",
+        "/private/etc",
+        "/etc",
+    ];
+    let lowered = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+    FORBIDDEN_PREFIXES_LOWER
         .iter()
-        .any(|prefix| path == Path::new(prefix) || path.starts_with(prefix))
+        .any(|prefix| lowered == Path::new(prefix) || lowered.starts_with(prefix))
 }
 
 fn verify_pack_dir_not_under_protected_system_paths(dir: &Path) -> Result<()> {
@@ -2269,7 +2300,7 @@ fn verify_pack_dir_not_under_protected_system_paths(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_safe_pack_out_dir(out_dir: &Path) -> Result<()> {
+fn ensure_safe_pack_out_dir(out_dir: &Path) -> Result<PathBuf> {
     let s = out_dir
         .to_str()
         .ok_or_else(|| anyhow!("pack directory must be valid UTF-8"))?;
@@ -2324,7 +2355,7 @@ fn ensure_safe_pack_out_dir(out_dir: &Path) -> Result<()> {
             canon_out.display()
         ));
     }
-    Ok(())
+    Ok(canon_out)
 }
 
 /// Pre-production `SystemDaemon` migration pack builder and offline dry-run validator (`Lv 62`).
@@ -2363,7 +2394,7 @@ pub fn build_system_daemon_migration_pack(
     if let Some(ref uds) = spec.l2_alert_uds {
         validate_safe_pack_path("l2_alert_uds", uds)?;
     }
-    ensure_safe_pack_out_dir(out_dir)?;
+    let canon_out_dir = ensure_safe_pack_out_dir(out_dir)?;
     validate_daemon_user(&spec.run_as_user)?;
     validate_daemon_group(&spec.run_as_group)?;
     validate_daemon_service_uid_gid(spec.service_uid, spec.service_gid)?;
@@ -2404,7 +2435,7 @@ pub fn build_system_daemon_migration_pack(
 
     let plist_xml = render_launchd_plist(&plist_spec)?;
     let plist_file = format!("{}.plist", spec.label);
-    let plist_out_path = out_dir.join(&plist_file);
+    let plist_out_path = canon_out_dir.join(&plist_file);
     let pre_validation = validate_daemon_plist_bytes(plist_xml.as_bytes(), &plist_out_path)?;
     if !pre_validation.valid {
         return Err(anyhow!(
@@ -2598,13 +2629,16 @@ pub fn build_system_daemon_migration_pack(
     }
 
     write_plist_atomic(&plist_out_path, plist_bytes)?;
-    write_plist_atomic(&out_dir.join(SYSTEM_DAEMON_MANIFEST_FILE), &manifest_bytes)?;
     write_plist_atomic(
-        &out_dir.join(SYSTEM_DAEMON_SHA256SUMS_FILE),
+        &canon_out_dir.join(SYSTEM_DAEMON_MANIFEST_FILE),
+        &manifest_bytes,
+    )?;
+    write_plist_atomic(
+        &canon_out_dir.join(SYSTEM_DAEMON_SHA256SUMS_FILE),
         sha256sums_content.as_bytes(),
     )?;
 
-    let validation = validate_system_daemon_migration_pack(out_dir)?;
+    let validation = validate_system_daemon_migration_pack(&canon_out_dir)?;
     if !validation.valid {
         return Err(anyhow!(
             "SystemDaemon migration pack self-validation failed: {}",
@@ -2614,7 +2648,7 @@ pub fn build_system_daemon_migration_pack(
 
     Ok(SystemDaemonPackBuildReport {
         schema_version: SYSTEM_DAEMON_PACK_SCHEMA_VERSION.to_owned(),
-        out_dir: out_dir.display().to_string(),
+        out_dir: canon_out_dir.display().to_string(),
         label: spec.label.clone(),
         plist_file,
         manifest_file: SYSTEM_DAEMON_MANIFEST_FILE.to_owned(),
@@ -2665,7 +2699,7 @@ pub fn validate_system_daemon_migration_pack(
 
     // 1. Inspect directory entries (reject symlinks/subdirectories/hidden tmp files)
     let mut actual_files = std::collections::BTreeSet::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(&canon_dir)? {
         let entry = entry?;
         let path = entry.path();
         let emeta = fs::symlink_metadata(&path)?;
@@ -2684,9 +2718,12 @@ pub fn validate_system_daemon_migration_pack(
         }
     }
 
-    // 2. Verify SHA256SUMS
-    let sums_path = dir.join(SYSTEM_DAEMON_SHA256SUMS_FILE);
+    // 2. Verify SHA256SUMS and retain the exact verified in-memory bytes for every file so
+    //    subsequent manifest & plist validation never re-reads from disk (zero TOCTOU).
+    let sums_path = canon_dir.join(SYSTEM_DAEMON_SHA256SUMS_FILE);
     let mut expected_hashes = std::collections::BTreeMap::new();
+    let mut verified_files: std::collections::BTreeMap<String, Vec<u8>> =
+        std::collections::BTreeMap::new();
     match read_regular_file_bounded(&sums_path, MAX_PLIST_BYTES) {
         Ok(raw_sums) => match std::str::from_utf8(&raw_sums) {
             Ok(sums_text) => {
@@ -2757,7 +2794,7 @@ pub fn validate_system_daemon_migration_pack(
                     format_ok = false;
                 }
                 for (fname, expected_hex) in &expected_hashes {
-                    let fpath = dir.join(fname);
+                    let fpath = canon_dir.join(fname);
                     match read_regular_file_bounded(&fpath, MAX_PLIST_BYTES) {
                         Ok(fbytes) => {
                             let actual_hex = sha256_hex_bytes(&fbytes);
@@ -2766,6 +2803,8 @@ pub fn validate_system_daemon_migration_pack(
                                     "SHA-256 mismatch for `{fname}`: expected {expected_hex}, got {actual_hex}"
                                 ));
                                 format_ok = false;
+                            } else {
+                                verified_files.insert(fname.clone(), fbytes);
                             }
                         }
                         Err(e) => {
@@ -2785,21 +2824,20 @@ pub fn validate_system_daemon_migration_pack(
         Err(e) => errors.push(format!("missing or invalid SHA256SUMS: {e}")),
     }
 
-    // 3. Parse & validate migration-manifest.json
-    let manifest_path = dir.join(SYSTEM_DAEMON_MANIFEST_FILE);
+    // 3. Parse & validate migration-manifest.json strictly from SHA-256-verified in-memory bytes.
     let manifest_opt: Option<SystemDaemonMigrationManifest> =
-        match read_regular_file_bounded(&manifest_path, MAX_PLIST_BYTES) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
+        match verified_files.get(SYSTEM_DAEMON_MANIFEST_FILE) {
+            Some(bytes) => match serde_json::from_slice(bytes) {
                 Ok(m) => Some(m),
                 Err(e) => {
                     errors.push(format!("invalid migration-manifest.json: {e}"));
                     None
                 }
             },
-            Err(e) => {
-                errors.push(format!(
-                    "missing or unreadable migration-manifest.json: {e}"
-                ));
+            None => {
+                errors.push(
+                    "migration-manifest.json missing or failed SHA256SUMS verification".to_owned(),
+                );
                 None
             }
         };
@@ -3074,29 +3112,31 @@ pub fn validate_system_daemon_migration_pack(
             );
         }
 
-        // 4. Validate `<label>.plist` strictly via `validate_plist_file_for_domain` + cross-check with manifest
-        let plist_path = dir.join(&m.plist_file);
-        match validate_plist_file_for_domain(&plist_path, LaunchdDomain::SystemDaemon) {
-            Ok(prep) => {
-                plist_valid = prep.valid;
-                plutil_checked = prep.plutil_checked;
-                plutil_ok = prep.plutil_ok;
-                if !prep.valid {
-                    for perr in prep.errors {
-                        errors.push(format!("plist: {perr}"));
+        // 4. Validate `<label>.plist` strictly from the SHA-256-verified in-memory bytes
+        //    (pipes bytes to `plutil -lint -` / `-convert json -o - -` via stdin on macOS so
+        //    there are ZERO disk re-reads / zero TOCTOU windows) + cross-check with manifest.
+        let plist_path = canon_dir.join(&m.plist_file);
+        match verified_files.get(&m.plist_file) {
+            Some(pbytes) => match validate_daemon_plist_bytes(pbytes, &plist_path) {
+                Ok(prep) => {
+                    plist_valid = prep.valid;
+                    plutil_checked = prep.plutil_checked;
+                    plutil_ok = prep.plutil_ok;
+                    if !prep.valid {
+                        for perr in prep.errors {
+                            errors.push(format!("plist: {perr}"));
+                        }
+                    } else {
+                        checks_passed.push("daemon_plist_strict_valid".to_owned());
                     }
-                } else {
-                    checks_passed.push("daemon_plist_strict_valid".to_owned());
-                }
-                if prep.label != m.label {
-                    errors.push(format!(
-                        "plist Label `{}` does not match manifest label `{}`",
-                        prep.label, m.label
-                    ));
-                    plist_valid = false;
-                }
-                if let Ok(pbytes) = read_regular_file_bounded(&plist_path, MAX_PLIST_BYTES) {
-                    if let Ok(ptext) = std::str::from_utf8(&pbytes) {
+                    if prep.label != m.label {
+                        errors.push(format!(
+                            "plist Label `{}` does not match manifest label `{}`",
+                            prep.label, m.label
+                        ));
+                        plist_valid = false;
+                    }
+                    if let Ok(ptext) = std::str::from_utf8(pbytes) {
                         if let Ok(pval) = parse_xml_plist_to_json(ptext) {
                             if let Some(dict) = pval.as_object() {
                                 if dict.get("UserName").and_then(Value::as_str)
@@ -3166,15 +3206,19 @@ pub fn validate_system_daemon_migration_pack(
                         }
                     }
                 }
-            }
-            Err(e) => errors.push(format!("failed to validate plist `{}`: {e}", m.plist_file)),
+                Err(e) => errors.push(format!("failed to validate plist `{}`: {e}", m.plist_file)),
+            },
+            None => errors.push(format!(
+                "plist `{}` missing or failed SHA256SUMS verification",
+                m.plist_file
+            )),
         }
     }
 
     let valid = errors.is_empty() && sha256sums_verified && plist_valid;
     Ok(SystemDaemonPackValidationReport {
         schema_version: SYSTEM_DAEMON_PACK_SCHEMA_VERSION.to_owned(),
-        pack_dir: dir.display().to_string(),
+        pack_dir: canon_dir.display().to_string(),
         label,
         plist_valid,
         plutil_checked,
@@ -4304,5 +4348,88 @@ mod tests {
                 "validator must reject symlink to `{target}`"
             );
         }
+    }
+
+    #[test]
+    fn r2a_08_install_quoting_control_chars_case_insensitive_forbidden_and_canon_out() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Control chars in source_plist must be rejected by both install_launch_daemon & install_launch_agent.
+        for bad in [
+            PathBuf::from("/tmp/evil\n.plist"),
+            PathBuf::from("/tmp/evil\r.plist"),
+            PathBuf::from("/tmp/evil\0.plist"),
+        ] {
+            assert!(install_launch_daemon(&bad, false).is_err());
+            assert!(install_launch_agent(&bad, false).is_err());
+        }
+
+        // 2. Dry-run install commands must single-quote BOTH source_plist and dst (safe with spaces & quotes).
+        let tricky_dir = tmp.path().join("o'malley dir");
+        fs::create_dir_all(&tricky_dir).unwrap();
+
+        let daemon_spec = sample_daemon_spec(tmp.path());
+        let daemon_xml = render_launchd_plist(&daemon_spec).unwrap();
+        let daemon_plist = tricky_dir.join("com.veil.proxy.daemon.plist");
+        write_plist_atomic(&daemon_plist, daemon_xml.as_bytes()).unwrap();
+        let dry_daemon = install_launch_daemon(&daemon_plist, false).unwrap();
+        let expected_daemon_src_q = shell_single_quote(daemon_plist.to_str().unwrap());
+        let expected_daemon_dst_q =
+            shell_single_quote("/Library/LaunchDaemons/com.veil.proxy.daemon.plist");
+        assert_eq!(
+            dry_daemon.commands[0],
+            format!(
+                "sudo install -o root -g wheel -m 0644 {expected_daemon_src_q} {expected_daemon_dst_q}"
+            )
+        );
+        assert_eq!(
+            dry_daemon.commands[1],
+            format!("sudo /bin/launchctl bootstrap system {expected_daemon_dst_q}")
+        );
+
+        let agent_spec = sample_spec(tmp.path());
+        let agent_xml = render_launchd_plist(&agent_spec).unwrap();
+        let agent_plist = tricky_dir.join("com.veil.proxy.hub.plist");
+        write_plist_atomic(&agent_plist, agent_xml.as_bytes()).unwrap();
+        let dry_agent = install_launch_agent(&agent_plist, false).unwrap();
+        let expected_agent_src_q = shell_single_quote(agent_plist.to_str().unwrap());
+        let expected_agent_dst_q = shell_single_quote(
+            user_launch_agent_path("com.veil.proxy.hub")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        );
+        assert_eq!(
+            dry_agent.commands[0],
+            format!("install -m 0644 {expected_agent_src_q} {expected_agent_dst_q}")
+        );
+        assert!(dry_agent.commands[1].ends_with(&expected_agent_dst_q));
+
+        // 3. Case-insensitive forbidden system pack paths + /Library/LaunchAgents.
+        for forbidden in [
+            "/Library/LaunchDaemons",
+            "/LIBRARY/LAUNCHDAEMONS",
+            "/library/launchdaemons/pack",
+            "/Library/LaunchAgents",
+            "/library/launchagents/pack",
+            "/LIBRARY/LAUNCHAGENTS",
+            "/SYSTEM/pack",
+            "/private/ETC/pack",
+            "/ETC/pack",
+        ] {
+            assert!(
+                is_forbidden_system_pack_path(Path::new(forbidden)),
+                "`{forbidden}` must be flagged as forbidden system pack path"
+            );
+        }
+
+        // 4. ensure_safe_pack_out_dir returns canonicalized PathBuf and build writes into it.
+        let out_dir = tmp.path().join("canon-pack");
+        let canon = ensure_safe_pack_out_dir(&out_dir).unwrap();
+        assert_eq!(canon, fs::canonicalize(&out_dir).unwrap());
+        let pack_spec = sample_pack_spec(tmp.path());
+        let build_rep = SystemDaemonMigrationPack::build(&pack_spec, &out_dir).unwrap();
+        assert_eq!(build_rep.out_dir, canon.display().to_string());
+        assert!(build_rep.validation.valid);
     }
 }

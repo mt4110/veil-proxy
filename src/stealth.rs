@@ -37,6 +37,10 @@ pub struct StealthAnalysis {
     pub extracted_fragments: Vec<String>,
     pub exempted_artifact_count: usize,
     pub exempted_artifact_bytes: usize,
+    #[serde(default)]
+    pub exempted_uuid_count: usize,
+    #[serde(default)]
+    pub exempted_uuid_bytes: usize,
 }
 
 /// Compute Shannon entropy (bits per byte) of a UTF-8 string.
@@ -1035,6 +1039,7 @@ fn is_chunk_verified_small_png_b64(s: &str) -> bool {
     let mut saw_iend = false;
     let mut width = 0usize;
     let mut height = 0usize;
+    let mut bit_depth = 0u8;
     let mut color_type = 0u8;
     let mut bpp = 0usize;
     let mut interlace = 0u8;
@@ -1070,7 +1075,7 @@ fn is_chunk_verified_small_png_b64(s: &str) -> bool {
             if !(1..=64).contains(&w) || !(1..=64).contains(&h) {
                 return false;
             }
-            let bit_depth = cdata[8];
+            bit_depth = cdata[8];
             color_type = cdata[9];
             let compression = cdata[10];
             let filter = cdata[11];
@@ -1090,15 +1095,23 @@ fn is_chunk_verified_small_png_b64(s: &str) -> bool {
             height = h;
             saw_ihdr = true;
         } else {
-            // Strictly allow standard non-text image chunks only (rejects tEXt / zTXt / iTXt smuggling).
+            // Strictly allow ONLY essential PNG chunks: `PLTE` (indexed color_type == 3,
+            // once before IDAT, bounded <= 48 bytes / 16 RGB entries), `IDAT` (<= 32 bytes),
+            // and `IEND`. All ancillary chunks (`cHRM`, `pHYs`, `bKGD`, `sRGB`, `gAMA`, `tRNS`,
+            // `tEXt`, `zTXt`, `iTXt`, etc.) are rejected fail-closed to prevent covert smuggling.
             match ctype {
                 b"PLTE" => {
-                    if !(3..=768).contains(&len) || !len.is_multiple_of(3) {
+                    if color_type != 3
+                        || saw_plte
+                        || saw_idat
+                        || !(3..=48).contains(&len)
+                        || !len.is_multiple_of(3)
+                        || (len / 3) > (1usize << bit_depth)
+                    {
                         return false;
                     }
                     saw_plte = true;
                 }
-                b"tRNS" | b"sRGB" | b"gAMA" | b"cHRM" | b"pHYs" | b"bKGD" => {}
                 b"IDAT" => {
                     if idat_stream.len().saturating_add(len) > 32 {
                         return false;
@@ -1191,7 +1204,7 @@ pub fn request_has_artifact_context(
 ) -> bool {
     current_strings.iter().any(|raw| {
         let s = raw.trim();
-        if s.is_empty() || s == artifact {
+        if s.is_empty() || s == artifact || s.contains(artifact) {
             return false;
         }
         let lc = s.to_ascii_lowercase();
@@ -2134,27 +2147,122 @@ fn is_common_json_key(s: &str) -> bool {
     )
 }
 
+fn is_encoded_run_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+fn is_b64_20byte_non_printable(s: &str) -> bool {
+    if !(27..=28).contains(&s.len()) {
+        return false;
+    }
+    let Ok(decoded) = STANDARD
+        .decode(s.as_bytes())
+        .or_else(|_| STANDARD_NO_PAD.decode(s.as_bytes()))
+    else {
+        return false;
+    };
+    decoded.len() == 20 && is_printable_text(&decoded).is_none()
+}
+
+/// Strictly parses an OpenSSH hashed `known_hosts` Ed25519 entry:
+/// `|1|<20B-b64-salt>|<20B-b64-mac> ssh-ed25519 <curve-verified-ed25519-pubkey>[ <comment>]`.
+/// Returns `(hashed_host_token, salt_b64, mac_b64, pubkey_b64, trailing_comment)`.
+fn parse_openssh_hashed_known_hosts_ed25519(s: &str) -> Option<(&str, &str, &str, &str, &str)> {
+    if !s.starts_with("|1|") {
+        return None;
+    }
+    let ws1 = s.find(char::is_whitespace)?;
+    let host_tok = &s[..ws1];
+    let mut parts = host_tok.split('|');
+    if !parts.next()?.is_empty() || parts.next()? != "1" {
+        return None;
+    }
+    let salt_b64 = parts.next()?;
+    let mac_b64 = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !is_b64_20byte_non_printable(salt_b64) || !is_b64_20byte_non_printable(mac_b64) {
+        return None;
+    }
+
+    let after_host = s[ws1..].trim_start();
+    let after_algo = after_host.strip_prefix("ssh-ed25519")?;
+    if !after_algo.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_algo = after_algo.trim_start();
+    let (pubkey_b64, trailing) = match after_algo.find(char::is_whitespace) {
+        Some(idx) => (&after_algo[..idx], after_algo[idx..].trim_start()),
+        None => (after_algo, ""),
+    };
+    if !is_openssh_ed25519_pubkey_wire_b64(pubkey_b64) {
+        return None;
+    }
+    Some((host_tok, salt_b64, mac_b64, pubkey_b64, trailing))
+}
+
+/// Checks whether a `> 128`-byte encoded-character run is purely a benign `/`-delimited
+/// URL or filesystem path composed solely of benign structured tokens (no `+` or `=`).
+fn is_benign_long_structured_path(s: &str) -> bool {
+    if s.len() <= 128 || s.len() > 512 || s.contains('+') || s.contains('=') || !s.contains('/') {
+        return false;
+    }
+    let segs: Vec<&str> = s.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segs.len() < 3 || segs.len() > 24 {
+        return false;
+    }
+    segs.iter().all(|seg| {
+        (seg.len() <= 3
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+            || is_benign_structured_token(seg)
+    })
+}
+
+fn extract_encoded_entropy_runs(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if is_encoded_run_byte(b) {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(st) = start.take() {
+            if idx - st >= 16 {
+                runs.push(&s[st..idx]);
+            }
+        }
+    }
+    if let Some(st) = start {
+        if bytes.len() - st >= 16 {
+            runs.push(&s[st..]);
+        }
+    }
+    runs
+}
+
 /// Analyze current payload strings together with prior persistent window fragments.
 pub fn analyze_stealth(
     scanner: &ScannerEngine,
     current_strings: &[String],
     prior_window: &VecDeque<String>,
 ) -> StealthAnalysis {
-    analyze_stealth_with_artifact_budget(
+    analyze_stealth_with_budgets(
         scanner,
         current_strings,
         prior_window,
         MAX_EXEMPT_ARTIFACTS_PER_REQUEST,
+        usize::MAX,
+        MAX_EXEMPT_UUIDS_PER_REQUEST,
         usize::MAX,
     )
 }
 
 /// Analyze current payload strings with an explicit cross-request persistent artifact exemption
 /// quota (`remaining_artifact_count`, `remaining_artifact_bytes`).
-///
-/// Once the per-request cap (`MAX_EXEMPT_ARTIFACTS_PER_REQUEST`), context requirement, or
-/// cross-request persistent artifact quota is exhausted, any additional binary digest / SRI /
-/// Ed25519 pubkey / PNG string is charged full covert Shannon entropy bits & bytes.
 pub fn analyze_stealth_with_artifact_budget(
     scanner: &ScannerEngine,
     current_strings: &[String],
@@ -2162,64 +2270,210 @@ pub fn analyze_stealth_with_artifact_budget(
     remaining_artifact_count: usize,
     remaining_artifact_bytes: usize,
 ) -> StealthAnalysis {
+    analyze_stealth_with_budgets(
+        scanner,
+        current_strings,
+        prior_window,
+        remaining_artifact_count,
+        remaining_artifact_bytes,
+        MAX_EXEMPT_UUIDS_PER_REQUEST,
+        usize::MAX,
+    )
+}
+
+/// Analyze current payload strings with explicit cross-request persistent artifact AND UUID/ULID
+/// exemption quotas.
+///
+/// Once the per-request cap (`MAX_EXEMPT_ARTIFACTS_PER_REQUEST` / `MAX_EXEMPT_UUIDS_PER_REQUEST`),
+/// context requirement, or cross-request persistent quota is exhausted, any additional binary
+/// digest / SRI / Ed25519 pubkey / PNG / UUID / ULID string is charged full covert Shannon
+/// entropy bits & bytes. Strings `> 128` bytes or containing whitespace/punctuation delimiters
+/// have contiguous encoded runs (`[A-Za-z0-9+/=\-_]{16,}`, sliced into 64-byte windows when
+/// `> 128` bytes) extracted and passed through the exact same entropy & exemption pipeline.
+pub fn analyze_stealth_with_budgets(
+    scanner: &ScannerEngine,
+    current_strings: &[String],
+    prior_window: &VecDeque<String>,
+    remaining_artifact_count: usize,
+    remaining_artifact_bytes: usize,
+    remaining_uuid_count: usize,
+    remaining_uuid_bytes: usize,
+) -> StealthAnalysis {
     let fragments = extract_candidate_fragments(current_strings);
     let effective_artifact_cap = MAX_EXEMPT_ARTIFACTS_PER_REQUEST.min(remaining_artifact_count);
+    let effective_uuid_cap = MAX_EXEMPT_UUIDS_PER_REQUEST.min(remaining_uuid_count);
 
-    // Compute entropy over compact covert-like fragments (no spaces, code/encoded shape).
+    // Compute entropy over compact covert-like fragments (no spaces, code/encoded shape)
+    // AND contiguous encoded runs extracted from `> 128`-byte or delimited strings.
     // Uses normalized entropy ratio `H / log2(min(len, 64))` so 4-char chunks
     // (whose theoretical max Shannon entropy is log2(4) = 2.0 bits/char) cannot
     // evade accounting under a fixed >2.0 threshold.
-    let mut total_bits = 0.0;
-    let mut high_entropy_bytes = 0usize;
-    let mut seen_exempt_uuids: BTreeSet<&str> = BTreeSet::new();
-    let mut seen_exempt_artifacts: BTreeSet<&str> = BTreeSet::new();
-    let mut exempted_artifact_bytes = 0usize;
-    let mut seen_exempt_tokens: BTreeSet<&str> = BTreeSet::new();
+    struct EntropyAccounting<'a> {
+        current_strings: &'a [String],
+        effective_artifact_cap: usize,
+        remaining_artifact_bytes: usize,
+        effective_uuid_cap: usize,
+        remaining_uuid_bytes: usize,
+        total_bits: f64,
+        high_entropy_bytes: usize,
+        seen_exempt_uuids: BTreeSet<String>,
+        exempted_uuid_bytes: usize,
+        seen_exempt_artifacts: BTreeSet<String>,
+        exempted_artifact_bytes: usize,
+        seen_exempt_tokens: BTreeSet<String>,
+    }
+
+    impl<'a> EntropyAccounting<'a> {
+        fn try_exempt_artifact(&mut self, key: &str, byte_len: usize) -> bool {
+            if self.seen_exempt_artifacts.contains(key) {
+                return true;
+            }
+            if self.seen_exempt_artifacts.len() < self.effective_artifact_cap
+                && self.exempted_artifact_bytes.saturating_add(byte_len)
+                    <= self.remaining_artifact_bytes
+            {
+                self.seen_exempt_artifacts.insert(key.to_string());
+                self.exempted_artifact_bytes =
+                    self.exempted_artifact_bytes.saturating_add(byte_len);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn try_exempt_token(&mut self, tok: &str) -> bool {
+            if self.seen_exempt_tokens.contains(tok) {
+                return true;
+            }
+            if self.seen_exempt_tokens.len() < MAX_EXEMPT_TOKENS_PER_REQUEST {
+                self.seen_exempt_tokens.insert(tok.to_string());
+                true
+            } else {
+                false
+            }
+        }
+
+        fn account_unit(&mut self, f: &str) {
+            if let Some(kind) = classify_benign_non_secret_artifact(f) {
+                if request_has_artifact_context(kind, self.current_strings, f)
+                    && self.try_exempt_artifact(f, f.len())
+                {
+                    return;
+                }
+            }
+            if is_benign_structured_token(f) {
+                if is_rfc4122_uuid(f) || is_crockford_ulid(f) {
+                    if self.seen_exempt_uuids.contains(f) {
+                        return;
+                    }
+                    if self.seen_exempt_uuids.len() < self.effective_uuid_cap
+                        && self.exempted_uuid_bytes.saturating_add(f.len())
+                            <= self.remaining_uuid_bytes
+                        && self.seen_exempt_tokens.len() < MAX_EXEMPT_TOKENS_PER_REQUEST
+                    {
+                        self.seen_exempt_uuids.insert(f.to_string());
+                        self.exempted_uuid_bytes = self.exempted_uuid_bytes.saturating_add(f.len());
+                        self.seen_exempt_tokens.insert(f.to_string());
+                        return;
+                    }
+                } else if self.try_exempt_token(f) {
+                    return;
+                }
+            }
+            let h = shannon_entropy_per_char(f);
+            let max_h = (f.len().min(64) as f64).log2().max(1.0);
+            let norm_h = h / max_h;
+            if (f.len() <= 8 && norm_h >= 0.72) || (f.len() > 8 && h >= 2.6) {
+                self.total_bits += h * (f.len() as f64);
+                self.high_entropy_bytes += f.len();
+            }
+        }
+
+        fn account_windowed_run(&mut self, run: &str) {
+            for chunk in run.as_bytes().chunks(64) {
+                if let Ok(win) = std::str::from_utf8(chunk) {
+                    if win.len() >= 4 {
+                        self.account_unit(win);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut acc = EntropyAccounting {
+        current_strings,
+        effective_artifact_cap,
+        remaining_artifact_bytes,
+        effective_uuid_cap,
+        remaining_uuid_bytes,
+        total_bits: 0.0,
+        high_entropy_bytes: 0,
+        seen_exempt_uuids: BTreeSet::new(),
+        exempted_uuid_bytes: 0,
+        seen_exempt_artifacts: BTreeSet::new(),
+        exempted_artifact_bytes: 0,
+        seen_exempt_tokens: BTreeSet::new(),
+    };
+
+    let mut inspected_fragments: BTreeSet<&str> = BTreeSet::new();
     for f in &fragments {
         if !is_covert_chunk_shape(f) {
             continue;
         }
-        if let Some(kind) = classify_benign_non_secret_artifact(f) {
-            if request_has_artifact_context(kind, current_strings, f) {
-                if seen_exempt_artifacts.contains(f.as_str()) {
-                    continue;
-                }
-                if seen_exempt_artifacts.len() < effective_artifact_cap
-                    && exempted_artifact_bytes.saturating_add(f.len()) <= remaining_artifact_bytes
-                {
-                    seen_exempt_artifacts.insert(f.as_str());
-                    exempted_artifact_bytes = exempted_artifact_bytes.saturating_add(f.len());
-                    continue;
-                }
-            }
+        inspected_fragments.insert(f.as_str());
+        acc.account_unit(f);
+    }
+
+    // Inspect contiguous encoded runs (`[A-Za-z0-9+/=\-_]{16,}`) inside strings that were
+    // skipped by `is_covert_chunk_shape` (length > 128 B or containing delimiters/whitespace).
+    for raw in current_strings {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_covert_chunk_shape(trimmed) {
+            continue;
         }
-        if is_benign_structured_token(f) {
-            if is_rfc4122_uuid(f) || is_crockford_ulid(f) {
-                if seen_exempt_uuids.contains(f.as_str())
-                    || (seen_exempt_uuids.len() < MAX_EXEMPT_UUIDS_PER_REQUEST
-                        && seen_exempt_tokens.len() < MAX_EXEMPT_TOKENS_PER_REQUEST)
-                {
-                    seen_exempt_uuids.insert(f.as_str());
-                    seen_exempt_tokens.insert(f.as_str());
-                    continue;
-                }
-            } else if seen_exempt_tokens.contains(f.as_str())
-                || seen_exempt_tokens.len() < MAX_EXEMPT_TOKENS_PER_REQUEST
-            {
-                seen_exempt_tokens.insert(f.as_str());
+        let scan_tail = if let Some((host_tok, salt_b64, mac_b64, pubkey_b64, trailing)) =
+            parse_openssh_hashed_known_hosts_ed25519(trimmed)
+        {
+            let hashed_bytes = salt_b64.len() + mac_b64.len();
+            let exempt_ok = request_has_artifact_context(
+                BenignArtifactKind::OpenSshEd25519Pubkey,
+                current_strings,
+                trimmed,
+            ) && acc.try_exempt_artifact(host_tok, hashed_bytes);
+            if !exempt_ok {
+                acc.account_unit(salt_b64);
+                acc.account_unit(mac_b64);
+            }
+            if !inspected_fragments.contains(pubkey_b64) {
+                acc.account_unit(pubkey_b64);
+            }
+            trailing
+        } else {
+            trimmed
+        };
+
+        for run in extract_encoded_entropy_runs(scan_tail) {
+            if inspected_fragments.contains(run) {
                 continue;
             }
-        }
-        let h = shannon_entropy_per_char(f);
-        let max_h = (f.len().min(64) as f64).log2().max(1.0);
-        let norm_h = h / max_h;
-        if (f.len() <= 8 && norm_h >= 0.72) || (f.len() > 8 && h >= 2.6) {
-            total_bits += h * (f.len() as f64);
-            high_entropy_bytes += f.len();
+            if run.len() <= 128 {
+                acc.account_unit(run);
+            } else if is_benign_long_structured_path(run) {
+                if !acc.try_exempt_token(run) {
+                    acc.account_windowed_run(run);
+                }
+            } else {
+                acc.account_windowed_run(run);
+            }
         }
     }
 
-    let exempted_artifact_count = seen_exempt_artifacts.len();
+    let mut total_bits = acc.total_bits;
+    let mut high_entropy_bytes = acc.high_entropy_bytes;
+    let exempted_artifact_count = acc.seen_exempt_artifacts.len();
+    let exempted_artifact_bytes = acc.exempted_artifact_bytes;
+    let exempted_uuid_count = acc.seen_exempt_uuids.len();
+    let exempted_uuid_bytes = acc.exempted_uuid_bytes;
 
     // Account for dictionary / mnemonic / word-list steganography channels.
     let (stego_bits, stego_bytes) = dictionary_stego_entropy_bits(current_strings);
@@ -2236,6 +2490,8 @@ pub fn analyze_stealth_with_artifact_budget(
                 extracted_fragments: fragments,
                 exempted_artifact_count,
                 exempted_artifact_bytes,
+                exempted_uuid_count,
+                exempted_uuid_bytes,
             };
         }
     }
@@ -2288,6 +2544,8 @@ pub fn analyze_stealth_with_artifact_budget(
                     extracted_fragments: fragments,
                     exempted_artifact_count,
                     exempted_artifact_bytes,
+                    exempted_uuid_count,
+                    exempted_uuid_bytes,
                 };
             }
 
@@ -2300,6 +2558,8 @@ pub fn analyze_stealth_with_artifact_budget(
                     extracted_fragments: fragments,
                     exempted_artifact_count,
                     exempted_artifact_bytes,
+                    exempted_uuid_count,
+                    exempted_uuid_bytes,
                 };
             }
         }
@@ -2312,6 +2572,8 @@ pub fn analyze_stealth_with_artifact_budget(
         extracted_fragments: fragments,
         exempted_artifact_count,
         exempted_artifact_bytes,
+        exempted_uuid_count,
+        exempted_uuid_bytes,
     }
 }
 
@@ -2701,5 +2963,163 @@ mod tests {
             analyze_stealth_with_artifact_budget(&scanner, &contextual_hex, &VecDeque::new(), 0, 0);
         assert!(exhausted.high_entropy_bytes >= 64 && exhausted.shannon_entropy_bits >= 200.0);
         assert_eq!(exhausted.exempted_artifact_count, 0);
+    }
+
+    #[test]
+    fn r2a_03_and_r2a_06_long_delimited_ciphertext_uuid_quota_and_strict_png_chunks() {
+        use ring::digest::{digest, SHA256, SHA512};
+
+        let scanner = test_scanner();
+
+        // 1. >128 B Base64 & Hex ciphertexts MUST charge full covert entropy (no >128 B bypass).
+        let mut raw_120 = Vec::with_capacity(120);
+        for i in 0..4u8 {
+            raw_120.extend_from_slice(
+                digest(&SHA256, format!("r2a-03-ct-block-{i}").as_bytes()).as_ref(),
+            );
+        }
+        raw_120.truncate(120);
+        let b64_160 = STANDARD.encode(&raw_120);
+        assert_eq!(b64_160.len(), 160);
+        let hex_160 = hex::encode(&raw_120[..80]);
+        assert_eq!(hex_160.len(), 160);
+
+        for long_ct in [&b64_160, &hex_160] {
+            let res = analyze_stealth(
+                &scanner,
+                &["msg".to_string(), long_ct.clone()],
+                &VecDeque::new(),
+            );
+            assert!(
+                res.high_entropy_bytes >= 160 && res.shannon_entropy_bits >= 500.0,
+                "160B ciphertext must charge full covert entropy: {res:?}"
+            );
+        }
+
+        // 2. Delimited ciphertexts (`:`, `,`, `;`, `"`, whitespace) MUST charge full covert entropy.
+        let b64_64 =
+            STANDARD.encode(digest(&SHA512, b"r2a-03-delimited-64b").as_ref())[..64].to_string();
+        for delimited in [
+            format!("a:{b64_64}"),
+            format!("prefix,{b64_64}"),
+            format!("prefix;{b64_64}"),
+            format!("prefix \"{b64_64}\""),
+            format!("note {b64_64} tail"),
+        ] {
+            let res = analyze_stealth(
+                &scanner,
+                &["note".to_string(), delimited.clone()],
+                &VecDeque::new(),
+            );
+            assert!(
+                res.high_entropy_bytes >= 64 && res.shannon_entropy_bits >= 200.0,
+                "delimited ciphertext `{delimited}` must charge full covert entropy: {res:?}"
+            );
+        }
+
+        // 3. `sha256:<64hex>` under generic key MUST NOT self-validate its own context.
+        let mut hex_64 = hex::encode(digest(&SHA256, b"r2a-03-self-ctx").as_ref());
+        hex_64.replace_range(0..2, "a4");
+        let self_ctx = analyze_stealth(
+            &scanner,
+            &["data".to_string(), format!("sha256:{hex_64}")],
+            &VecDeque::new(),
+        );
+        assert!(
+            self_ctx.high_entropy_bytes >= 64 && self_ctx.exempted_artifact_count == 0,
+            "sha256:<hex> under generic key must not self-validate: {self_ctx:?}"
+        );
+
+        // 4. Cross-request UUID/ULID quota exhaustion overflows into full covert entropy.
+        let uuid = "550e8400-e29b-41d4-a716-4466554400aa".to_string();
+        let ulid = "01JGF8K2M0ABCDEFGHJKMNPQRS".to_string();
+        let within_quota = analyze_stealth_with_budgets(
+            &scanner,
+            &[uuid.clone(), ulid.clone()],
+            &VecDeque::new(),
+            4,
+            4096,
+            4,
+            4096,
+        );
+        assert_eq!(within_quota.high_entropy_bytes, 0);
+        assert_eq!(within_quota.exempted_uuid_count, 2);
+        assert_eq!(within_quota.exempted_uuid_bytes, 36 + 26);
+
+        let exhausted_uuid =
+            analyze_stealth_with_budgets(&scanner, &[uuid, ulid], &VecDeque::new(), 4, 4096, 0, 0);
+        assert!(
+            exhausted_uuid.high_entropy_bytes >= 62 && exhausted_uuid.shannon_entropy_bits >= 200.0,
+            "exhausted UUID/ULID quota must charge covert entropy: {exhausted_uuid:?}"
+        );
+        assert_eq!(exhausted_uuid.exempted_uuid_count, 0);
+
+        // 5. R2A-06 PNG chunk hardening: reject ancillary chunks (cHRM, pHYs, bKGD, sRGB, gAMA, tRNS)
+        //    and reject PLTE when color_type != 3, even with valid CRC-32 + valid IDAT!
+        let push_chunk = |out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(ctype);
+            out.extend_from_slice(data);
+            let crc = crc32_ieee(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        };
+        let make_1x1_png_with_extra =
+            |color_type: u8, extra_ctype: Option<&[u8; 4]>, extra_data: &[u8]| -> String {
+                let mut png = Vec::new();
+                png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+                let mut ihdr = Vec::with_capacity(13);
+                ihdr.extend_from_slice(&1u32.to_be_bytes());
+                ihdr.extend_from_slice(&1u32.to_be_bytes());
+                ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+                push_chunk(&mut png, b"IHDR", &ihdr);
+                if let Some(ct) = extra_ctype {
+                    push_chunk(&mut png, ct, extra_data);
+                }
+                let scanline: Vec<u8> = match color_type {
+                    3 => vec![0x00, 0x00],
+                    _ => vec![0x00, 0x11, 0x82, 0xfe, 0xff],
+                };
+                let adler = adler32_rfc1950(&scanline);
+                let mut idat = Vec::new();
+                idat.extend_from_slice(&[0x78, 0x01]);
+                let slen = scanline.len() as u16;
+                idat.push(0x01);
+                idat.extend_from_slice(&slen.to_le_bytes());
+                idat.extend_from_slice(&(!slen).to_le_bytes());
+                idat.extend_from_slice(&scanline);
+                idat.extend_from_slice(&adler.to_be_bytes());
+                push_chunk(&mut png, b"IDAT", &idat);
+                push_chunk(&mut png, b"IEND", &[]);
+                STANDARD.encode(&png)
+            };
+
+        // Valid indexed PNG (color_type == 3) with single PLTE <= 48B before IDAT passes.
+        let valid_indexed = make_1x1_png_with_extra(3, Some(b"PLTE"), &[0x12, 0x84, 0xf0]);
+        assert!(is_chunk_verified_small_png_b64(&valid_indexed));
+
+        // PLTE on RGBA (color_type == 6) MUST be rejected.
+        let plte_on_rgba = make_1x1_png_with_extra(6, Some(b"PLTE"), &[0x12, 0x84, 0xf0]);
+        assert!(!is_chunk_verified_small_png_b64(&plte_on_rgba));
+
+        // All ancillary chunks MUST be rejected fail-closed.
+        for (ctype, payload) in [
+            (b"cHRM", &[0x91, 0xa2, 0xb3, 0xc4][..]),
+            (
+                b"pHYs",
+                &[0x00, 0x00, 0x0b, 0x13, 0x00, 0x00, 0x0b, 0x13, 0x01][..],
+            ),
+            (b"bKGD", &[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe][..]),
+            (b"sRGB", &[0x00][..]),
+            (b"gAMA", &[0x00, 0x00, 0xb1, 0x8f][..]),
+            (b"tRNS", &[0x80][..]),
+        ] {
+            let smuggled = make_1x1_png_with_extra(6, Some(ctype), payload);
+            assert!(
+                !is_chunk_verified_small_png_b64(&smuggled),
+                "PNG ancillary chunk {:?} must be rejected fail-closed",
+                std::str::from_utf8(ctype)
+            );
+        }
     }
 }

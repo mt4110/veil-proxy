@@ -1075,3 +1075,282 @@ fn lv62_cli_pack_daemon_and_validate_daemon_pack_e2e() {
     assert_eq!(val_json["sha256sums_verified"], true);
     assert_eq!(val_json["plist_valid"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2a_03_and_r2a_06_gateway_blocks_long_delimited_ciphertext_uuid_packing_and_ancillary_png()
+{
+    let sink = IndependentHttpSink::spawn().await.expect("sink");
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+
+    // Build deterministic 160-byte Base64 & Hex ciphertexts and 64-byte delimited ciphertexts.
+    let mut ct_raw = Vec::with_capacity(120);
+    for i in 0..4u8 {
+        ct_raw.extend_from_slice(digest(&SHA256, format!("r2a-03-e2e-{i}").as_bytes()).as_ref());
+    }
+    ct_raw.truncate(120);
+    let b64_160 = B64_STANDARD.encode(&ct_raw);
+    let hex_160 = hex::encode(&ct_raw[..80]);
+    let b64_64 =
+        B64_STANDARD.encode(digest(&SHA512, b"r2a-03-e2e-delim").as_ref())[..64].to_string();
+
+    // Build a valid-CRC PNG smuggling covert bytes inside an ancillary `bKGD` chunk.
+    let mut png_bkgd = Vec::new();
+    png_bkgd.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_png_chunk(&mut png_bkgd, b"IHDR", &ihdr);
+    push_png_chunk(
+        &mut png_bkgd,
+        b"bKGD",
+        &[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe],
+    );
+    let scanline = [0x00u8, 0x11, 0x82, 0xfe, 0xff];
+    let adler = png_adler32(&scanline);
+    let mut idat = Vec::new();
+    idat.extend_from_slice(&[0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff]);
+    idat.extend_from_slice(&scanline);
+    idat.extend_from_slice(&adler.to_be_bytes());
+    push_png_chunk(&mut png_bkgd, b"IDAT", &idat);
+    push_png_chunk(&mut png_bkgd, b"IEND", &[]);
+    let ancillary_png_b64 = B64_STANDARD.encode(&png_bkgd);
+
+    let single_req_lock_cases: Vec<(&str, String)> = vec![
+        (
+            "b64_160_over_128",
+            serde_json::json!({"note": b64_160}).to_string(),
+        ),
+        (
+            "hex_160_over_128",
+            serde_json::json!({"note": hex_160}).to_string(),
+        ),
+        (
+            "colon_delimited_b64",
+            serde_json::json!({"note": format!("a:{b64_64}")}).to_string(),
+        ),
+        (
+            "comma_delimited_b64",
+            serde_json::json!({"note": format!("a,{b64_64}")}).to_string(),
+        ),
+        (
+            "space_delimited_b64",
+            serde_json::json!({"note": format!("hello {b64_64} world")}).to_string(),
+        ),
+        (
+            "self_context_sha256_prefix",
+            serde_json::json!({"data": format!("sha256:{}", sha256_hex_for("r2a-03-self"))})
+                .to_string(),
+        ),
+        (
+            "ancillary_bkgd_png",
+            serde_json::json!({
+                "faviconDataUri": format!("data:image/png;base64,{ancillary_png_b64}"),
+                "rawPngIconBase64": ancillary_png_b64
+            })
+            .to_string(),
+        ),
+    ];
+
+    for (label, body) in single_req_lock_cases {
+        let dir = tempdir().unwrap();
+        let wk = format!("r2a-wk-{label}");
+        let up = format!("r2a-up-{label}");
+        let gw = spawn_gateway(GatewayState::new(
+            GatewayConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                upstream_base_url: format!("http://{}", sink.addr),
+                upstream_id: up.clone(),
+                local_auth_token: None,
+                require_json: true,
+                enable_stealth_and_budget: true,
+                workload_id: wk.clone(),
+                ..Default::default()
+            },
+            build_scanner(),
+            CredentialBroker::new(),
+            PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap(),
+            AntiEsrChain::new("1".repeat(64)).unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/v1/r2a/{label}", gw.addr))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+        let resp = client.request(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            429,
+            "R2A case `{label}` must charge covert entropy and return 429"
+        );
+        assert!(
+            gw.state
+                .store
+                .lock()
+                .unwrap()
+                .is_persistent_locked(&wk, &up),
+            "R2A case `{label}` must permanently lock destination"
+        );
+        gw.shutdown().await;
+    }
+
+    // Cross-request UUID/ULID packing (4 per request) MUST exhaust persistent UUID quota and lock!
+    let uuid_dir = tempdir().unwrap();
+    let policy = BudgetPolicy {
+        persistent_max_exempt_uuids: 8,
+        ..BudgetPolicy::default()
+    };
+    let wk = "r2a-uuid-packing-agent";
+    let up = "r2a-uuid-packing-upstream";
+    {
+        let gw = spawn_gateway(GatewayState::new(
+            GatewayConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                upstream_base_url: format!("http://{}", sink.addr),
+                upstream_id: up.to_string(),
+                local_auth_token: None,
+                require_json: true,
+                enable_stealth_and_budget: true,
+                workload_id: wk.to_string(),
+                ..Default::default()
+            },
+            build_scanner(),
+            CredentialBroker::new(),
+            PersistentStateStore::open(uuid_dir.path(), policy.clone()).unwrap(),
+            AntiEsrChain::new("2".repeat(64)).unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let mut locked_step = None;
+        for step in 0..5usize {
+            let body = serde_json::json!({
+                "ids": [
+                    format!("550e8400-e29b-41d4-a716-44665544{:04x}", step * 4 + 1),
+                    format!("6ba7b810-9dad-11d1-80b4-00c04fd4{:04x}", step * 4 + 2),
+                    synth_ulid(step * 4 + 3),
+                    synth_ulid(step * 4 + 4),
+                ]
+            })
+            .to_string();
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/r2a/uuid/{step}", gw.addr))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            if resp.status() == 429 {
+                locked_step = Some(step);
+                break;
+            }
+            assert_eq!(resp.status(), 200);
+        }
+        assert_eq!(
+            locked_step,
+            Some(2),
+            "3rd request packing 4 UUID/ULIDs (9th-12th) must exhaust quota=8 and trip lock"
+        );
+        assert!(gw.state.store.lock().unwrap().is_persistent_locked(wk, up));
+        gw.shutdown().await;
+    }
+
+    let reopened = PersistentStateStore::open(uuid_dir.path(), policy).unwrap();
+    assert!(
+        reopened.is_persistent_locked(wk, up),
+        "UUID/ULID quota persistent lock must survive restart via WAL"
+    );
+
+    sink.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2b_02_http_sink_oracle_writes_atomic_report_on_sigterm() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_veil-proxy");
+    let tmp = tempdir().expect("tempdir");
+    let report_path = tmp.path().join("oracle-report.json");
+
+    let mut child = Command::new(bin)
+        .args([
+            "http-sink-oracle",
+            "--listen",
+            "127.0.0.1:0",
+            "--duration-secs",
+            "60",
+            "--report-out",
+            report_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn http-sink-oracle");
+
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let mut reader = BufReader::new(stderr);
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .expect("read ready line from http-sink-oracle");
+    let addr = ready_line
+        .trim()
+        .strip_prefix("HTTP_SINK_ORACLE_READY addr=")
+        .expect("expected HTTP_SINK_ORACLE_READY addr=<addr>")
+        .to_string();
+
+    // Send one live HTTP request to the oracle before stopping it early with SIGTERM.
+    let probe_body = r#"{"probe":"r2b-02-sigterm"}"#;
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{addr}/probe"))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(probe_body)))
+        .unwrap();
+    let resp = client.request(req).await.expect("send probe to oracle");
+    assert_eq!(resp.status(), 200);
+
+    // Send SIGTERM well before the 60s timeout.
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "failed to send SIGTERM to http-sink-oracle");
+
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .expect("join wait")
+        .expect("wait on http-sink-oracle");
+    assert!(
+        status.success(),
+        "http-sink-oracle must exit 0 on SIGTERM, got {status}"
+    );
+
+    // Verify atomic report exists, has 0600 permissions, no `.tmp` remnants, and valid JSON payload.
+    assert!(report_path.is_file(), "report-out must exist after SIGTERM");
+    let mode = std::fs::symlink_metadata(&report_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "oracle report must be written with mode 0600");
+
+    let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "zero .tmp remnants expected");
+
+    let raw = std::fs::read_to_string(&report_path).expect("read oracle report");
+    let rep: serde_json::Value = serde_json::from_str(&raw).expect("parse oracle report JSON");
+    assert_eq!(rep["listen"], addr);
+    assert_eq!(rep["requests_received"], 1);
+    assert_eq!(rep["total_bytes_received"], probe_body.len());
+    assert_eq!(rep["observations"].as_array().map(Vec::len), Some(1));
+}
