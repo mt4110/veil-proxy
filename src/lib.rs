@@ -16,6 +16,8 @@ pub use veil_formal_model as formal_model;
 pub mod gateway;
 pub mod handoff;
 pub mod keeper;
+pub mod l2_alert_sink;
+pub mod launchd_ops;
 pub mod lv12_soak;
 pub mod lv13_deception;
 pub mod macos_pf;

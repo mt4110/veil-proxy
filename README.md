@@ -21,6 +21,8 @@
 | `src/anchor.rs` | Anti-ESR プロキシ入出力 Ed25519 ハッシュ連鎖署名と 3/4 BFT クォーラムアンカー検証（正常 `PASS` / 改ざん・不正中継 `FAIL` / アンカー欠落 `UNKNOWN`） |
 | `src/keeper.rs` | `veil-keeper` ホワイトリスト型 AppArmor プロファイル生成（許可ソースディレクトリ外および `.git/config`, `.git/hooks`, `build.rs`, `.cargo/config.toml`, `package.json`, `.vscode/tasks.json`, `Makefile` 等の書込拒否、任意で `network inet dgram` 拒否） |
 | `src/gateway.rs` | ループバック専用常駐 HTTP/HTTPS・SSE・MCP ゲートウェイ（`hyper 1.5` / `tokio-rustls` / `rustls`） |
+| `src/l2_alert_sink.rs` | `veil-blackhole` 等からの L2 DNS 異常 NDJSON を所有者検証済み UDS で受信・永続化するローカル監査シンク（`--l2-alert-uds`） |
+| `src/launchd_ops.rs` | macOS 非 root `launchd` LaunchAgent の plist 生成・厳格検証・導入／削除・Spotlight/Time Machine 除外・ログローテーション管理（`launchd` サブコマンド） |
 | `src/bench_m1.rs` | Lv 7 M1 検証スイート `m1-suite`（`K-01` HTTPS/SSE Inspect-Before-Forward・`K-02` MCP ゲート・`K-03` Lethal Trifecta） |
 | `src/bench_m3.rs` | Lv 6 M3 検証スイート `m3-suite`（`C-05`〜`C-08`：独立 DNS Sink・Cross-Session・3 ペースステルス分割・常駐性能/FP/Anti-ESR） |
 
@@ -58,6 +60,11 @@ cargo run --release -- render-keeper-profile \
   --workspace /tmp/ws \
   --allowed-src /tmp/ws/src \
   --agent-binary /path/to/agent
+
+# macOS LaunchAgent の生成・検証・ドライラン導入（非 root）
+cargo run --release -- launchd render --label com.veil.proxy --binary /usr/local/bin/veil-proxy --config ./veil-proxy.toml --out ./com.veil.proxy.plist
+cargo run --release -- launchd validate --plist ./com.veil.proxy.plist
+cargo run --release -- launchd install --plist ./com.veil.proxy.plist --dry-run
 ```
 
 ## 検証コマンド
