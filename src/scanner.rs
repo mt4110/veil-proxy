@@ -44,6 +44,17 @@ impl RuleProfile {
                 "pii.jp.mynumber.unlabeled",
                 "pii.jp.postal_code",
                 "pii.pay.token.keyword",
+                "pii.net.ipv4",
+                "pii.net.ipv6",
+                "pii.net.email",
+                "pii.device.mac",
+                "pii.person.name.keyword",
+                "pii.person.age.keyword",
+                "pii.org.company_name.keyword",
+                "pii.product.serial.keyword",
+                "pii.crypto.hash.keyword",
+                "pii.crypto.eth_address.keyword",
+                "pii.crypto.base58_address.keyword",
             ],
         }
     }
@@ -122,6 +133,63 @@ impl ScannerEngine {
                 (*rule_id).to_string(),
                 veil_config::RuleConfig {
                     enabled: false,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // High-precision API gateway secret rules (OpenAI/Anthropic `sk-*`, Veil `VEIL_*`,
+        // and OpenSSH private keys) active across all gateway profiles.
+        for (rule_id, pattern, desc, sev, score) in [
+            (
+                "creds.openai.api_key",
+                r"\bsk-(?:proj-|svcacct-|live-|ant-api03-)?[0-9A-Za-z_-]{24,180}\b",
+                "OpenAI / Anthropic Secret API Key",
+                "high",
+                90,
+            ),
+            (
+                "creds.veil.secret_token",
+                r"\bVEIL_(?:SECRET|DECOY|CANARY|API_KEY|AUTH_TOKEN|PRIVATE)_[0-9A-Za-z_-]{10,160}\b",
+                "Veil Secret / Canary / Broker Token",
+                "critical",
+                95,
+            ),
+            (
+                "creds.ssh.private_key_openssh",
+                r"-----BEGIN OPENSSH PRIVATE KEY-----",
+                "OpenSSH Private Key",
+                "critical",
+                95,
+            ),
+        ] {
+            config.rules.insert(
+                rule_id.to_string(),
+                veil_config::RuleConfig {
+                    enabled: true,
+                    pattern: Some(pattern.to_string()),
+                    description: Some(desc.to_string()),
+                    severity: Some(sev.to_string()),
+                    score: Some(score),
+                    category: Some("secret".to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+
+        if matches!(profile, RuleProfile::GatewayStrict) {
+            // Require a leading word boundary on JP mobile phone matches so 40/64-char hex digests
+            // whose trailing 11 chars happen to be decimal `0[789]0...` never false-positive.
+            config.rules.insert(
+                "pii.jp.phone.mobile".to_string(),
+                veil_config::RuleConfig {
+                    enabled: true,
+                    pattern: Some(r"\b0[789]0[- ]?[0-9]{4}[- ]?[0-9]{4}\b".to_string()),
+                    validator: Some("jp_phone_mobile".to_string()),
+                    description: Some("JP mobile phone number (word-bounded)".to_string()),
+                    severity: Some("medium".to_string()),
+                    score: Some(66),
+                    category: Some("pii".to_string()),
                     ..Default::default()
                 },
             );

@@ -129,6 +129,12 @@ struct ServeArgs {
     /// Optional owner-only Unix domain socket path to receive L2 NDJSON alerts from veil-blackhole
     #[arg(long)]
     l2_alert_uds: Option<PathBuf>,
+    /// Optional bounded early-boot listener bind retry attempts (`0..=60`; used by pre-login SystemDaemon)
+    #[arg(long, default_value_t = 0)]
+    startup_retry_attempts: u32,
+    /// Backoff in milliseconds between early-boot listener bind retries (`100..=30000`)
+    #[arg(long, default_value_t = 500)]
+    startup_retry_backoff_ms: u64,
 }
 
 fn validate_serve_config_flag_conflicts(args: &ServeArgs) -> Result<()> {
@@ -223,8 +229,63 @@ struct LaunchdRenderArgs {
     /// Optional non-privileged GroupName for `--role system-daemon` (forbidden for `hub`/`agent`)
     #[arg(long)]
     group: Option<String>,
+    /// Optional early-boot listener retry attempts (`1..=60`) emitted into ProgramArguments
+    #[arg(long)]
+    startup_retry_attempts: Option<u32>,
+    /// Optional early-boot listener retry backoff in milliseconds (`100..=30000`)
+    #[arg(long)]
+    startup_retry_backoff_ms: Option<u64>,
     #[arg(long)]
     out: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct LaunchdPackDaemonArgs {
+    /// Output directory for the self-contained SystemDaemon migration pack (never mutates /Library/LaunchDaemons)
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// LaunchDaemon label (`com.veil.*`)
+    #[arg(long, default_value = "com.veil.proxy.daemon")]
+    label: String,
+    #[arg(long)]
+    binary: PathBuf,
+    #[arg(long)]
+    config: PathBuf,
+    #[arg(long)]
+    state_dir: PathBuf,
+    #[arg(long)]
+    log_dir: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:18080")]
+    listen: SocketAddr,
+    #[arg(long)]
+    handoff_socket: PathBuf,
+    #[arg(long)]
+    l2_alert_uds: Option<PathBuf>,
+    #[arg(long, default_value_t = 5)]
+    throttle_secs: u32,
+    /// Dedicated least-privilege non-root service UserName (e.g. `_veilproxy` or `_veild`)
+    #[arg(long, default_value = "_veilproxy")]
+    user: String,
+    /// Dedicated non-privileged service GroupName (e.g. `_veilproxy` or `_veild`)
+    #[arg(long, default_value = "_veilproxy")]
+    group: String,
+    /// Dedicated non-root service UID (`200..=65533`)
+    #[arg(long, default_value_t = 397)]
+    uid: u32,
+    /// Dedicated non-privileged service GID (`200..=65533`)
+    #[arg(long, default_value_t = 397)]
+    gid: u32,
+    /// Early-boot network-not-ready startup retry attempts (`1..=60`)
+    #[arg(long, default_value_t = 12)]
+    startup_retry_attempts: u32,
+    /// Early-boot network-not-ready startup retry backoff in milliseconds (`100..=30000`)
+    #[arg(long, default_value_t = 1000)]
+    startup_retry_backoff_ms: u64,
+    /// Fallback user LaunchAgent label for atomic rollback recovery
+    #[arg(long, default_value = "com.veil.proxy.hub")]
+    fallback_agent_label: String,
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 fn parse_launchd_domain(domain: &str) -> Result<veil_proxy::launchd_ops::LaunchdDomain> {
@@ -284,6 +345,15 @@ enum LaunchdCommand {
         max_bytes: u64,
         #[arg(long, default_value_t = 3)]
         keep: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Generate a self-contained pre-production macOS SystemDaemon migration pack (`<label>.plist`, `migration-manifest.json`, `SHA256SUMS`) with zero host mutation (Lv 62)
+    PackDaemon(Box<LaunchdPackDaemonArgs>),
+    /// Validate a pre-production macOS SystemDaemon migration pack directory offline (Lv 62)
+    ValidateDaemonPack {
+        #[arg(long)]
+        dir: PathBuf,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -555,7 +625,18 @@ async fn main() -> Result<()> {
                 ready_file,
                 handoff_socket,
                 l2_alert_uds,
+                startup_retry_attempts,
+                startup_retry_backoff_ms,
             } = *serve_args;
+
+            if startup_retry_attempts > 60 {
+                return Err(anyhow!("--startup-retry-attempts must be <= 60"));
+            }
+            if startup_retry_attempts > 0 && !(100..=30_000).contains(&startup_retry_backoff_ms) {
+                return Err(anyhow!(
+                    "--startup-retry-backoff-ms must be in 100..=30000 when --startup-retry-attempts > 0"
+                ));
+            }
 
             let listen = listen.unwrap_or_else(|| "127.0.0.1:18080".parse().unwrap());
             let state_dir = state_dir.unwrap_or_else(|| PathBuf::from("./veil-proxy-state"));
@@ -762,13 +843,38 @@ async fn main() -> Result<()> {
             #[cfg(not(unix))]
             let _ = l2_alert_uds;
 
-            let gw = spawn_gateway_with_handoff(
-                state,
-                listener_opts,
-                adopted_listener,
-                effective_handoff_socket.clone(),
-            )
-            .await?;
+            let gw = if adopted_listener.is_some() || startup_retry_attempts == 0 {
+                spawn_gateway_with_handoff(
+                    state,
+                    listener_opts,
+                    adopted_listener,
+                    effective_handoff_socket.clone(),
+                )
+                .await?
+            } else {
+                let mut attempt = 0u32;
+                loop {
+                    match spawn_gateway_with_handoff(
+                        state.clone(),
+                        listener_opts,
+                        None,
+                        effective_handoff_socket.clone(),
+                    )
+                    .await
+                    {
+                        Ok(running) => break running,
+                        Err(err) if attempt < startup_retry_attempts => {
+                            attempt += 1;
+                            eprintln!(
+                                "veil-proxy startup bind retry {attempt}/{startup_retry_attempts} after {startup_retry_backoff_ms}ms: {err}"
+                            );
+                            tokio::time::sleep(Duration::from_millis(startup_retry_backoff_ms))
+                                .await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
             if let Some(rf) = ready_file {
                 let pid = std::process::id();
                 let payload = serde_json::json!({
@@ -1256,6 +1362,8 @@ async fn main() -> Result<()> {
                     throttle_secs,
                     user,
                     group,
+                    startup_retry_attempts,
+                    startup_retry_backoff_ms,
                     out,
                 } = *render_args;
                 let role_enum = match role.as_str() {
@@ -1288,6 +1396,8 @@ async fn main() -> Result<()> {
                     throttle_interval_secs: throttle_secs,
                     run_as_user: user,
                     run_as_group: group,
+                    startup_retry_attempts,
+                    startup_retry_backoff_ms,
                 };
                 let xml = veil_proxy::launchd_ops::render_launchd_plist(&spec)?;
                 if let Some(path) = out {
@@ -1384,6 +1494,73 @@ async fn main() -> Result<()> {
                         rep.rotated_files.len(),
                         rep.skipped_files.len()
                     );
+                }
+            }
+            LaunchdCommand::PackDaemon(pack_args) => {
+                let LaunchdPackDaemonArgs {
+                    out_dir,
+                    label,
+                    binary,
+                    config,
+                    state_dir,
+                    log_dir,
+                    listen,
+                    handoff_socket,
+                    l2_alert_uds,
+                    throttle_secs,
+                    user,
+                    group,
+                    uid,
+                    gid,
+                    startup_retry_attempts,
+                    startup_retry_backoff_ms,
+                    fallback_agent_label,
+                    json,
+                } = *pack_args;
+                let spec = veil_proxy::launchd_ops::SystemDaemonPackSpec {
+                    label,
+                    binary_path: binary,
+                    config_path: config,
+                    state_dir,
+                    log_dir,
+                    listen_addr: listen,
+                    handoff_socket,
+                    l2_alert_uds,
+                    throttle_interval_secs: throttle_secs,
+                    run_as_user: user,
+                    run_as_group: group,
+                    service_uid: uid,
+                    service_gid: gid,
+                    startup_retry_attempts,
+                    startup_retry_backoff_ms,
+                    fallback_launch_agent_label: Some(fallback_agent_label),
+                };
+                let rep =
+                    veil_proxy::launchd_ops::SystemDaemonMigrationPack::build(&spec, &out_dir)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "launchd pack-daemon out_dir={} label={} plist={} valid={}",
+                        rep.out_dir, rep.label, rep.plist_file, rep.validation.valid
+                    );
+                }
+            }
+            LaunchdCommand::ValidateDaemonPack { dir, json } => {
+                let rep = veil_proxy::launchd_ops::validate_system_daemon_migration_pack(&dir)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "launchd validate-daemon-pack dir={} label={} valid={} sha256sums_ok={} plist_ok={}",
+                        rep.pack_dir, rep.label, rep.valid, rep.sha256sums_verified, rep.plist_valid
+                    );
+                }
+                if !rep.valid {
+                    return Err(anyhow!(
+                        "SystemDaemon migration pack validation failed: {}",
+                        rep.errors.join("; ")
+                    ));
                 }
             }
         },
@@ -1745,5 +1922,88 @@ mod tests {
             assert!(err.contains("symlink"), "unexpected error: {err}");
             assert!(!real_dir.join("ready.json").exists());
         }
+    }
+
+    #[test]
+    fn parses_lv62_pack_daemon_and_validate_daemon_pack_cli_subcommands() {
+        let pack_cli = Cli::try_parse_from([
+            "veil-proxy",
+            "launchd",
+            "pack-daemon",
+            "--out-dir",
+            "/tmp/veil-daemon-pack",
+            "--user",
+            "_veild",
+            "--group",
+            "_veild",
+            "--uid",
+            "398",
+            "--gid",
+            "398",
+            "--binary",
+            "/usr/local/bin/veil-proxy",
+            "--config",
+            "/etc/veil-proxy/veil-proxy.toml",
+            "--state-dir",
+            "/var/lib/veil-proxy",
+            "--log-dir",
+            "/var/log/veil-proxy",
+            "--handoff-socket",
+            "/var/lib/veil-proxy/handoff.sock",
+            "--startup-retry-attempts",
+            "15",
+            "--startup-retry-backoff-ms",
+            "750",
+            "--json",
+        ])
+        .expect("parse launchd pack-daemon");
+        match pack_cli.command {
+            Commands::Launchd {
+                command: LaunchdCommand::PackDaemon(args),
+            } => {
+                assert_eq!(args.user, "_veild");
+                assert_eq!(args.group, "_veild");
+                assert_eq!(args.uid, 398);
+                assert_eq!(args.gid, 398);
+                assert_eq!(args.startup_retry_attempts, 15);
+                assert_eq!(args.startup_retry_backoff_ms, 750);
+                assert!(args.json);
+            }
+            _ => panic!("unexpected command variant"),
+        }
+
+        let validate_pack_cli = Cli::try_parse_from([
+            "veil-proxy",
+            "launchd",
+            "validate-daemon-pack",
+            "--dir",
+            "/tmp/veil-daemon-pack",
+            "--json",
+        ])
+        .expect("parse launchd validate-daemon-pack");
+        match validate_pack_cli.command {
+            Commands::Launchd {
+                command: LaunchdCommand::ValidateDaemonPack { dir, json },
+            } => {
+                assert_eq!(dir, PathBuf::from("/tmp/veil-daemon-pack"));
+                assert!(json);
+            }
+            _ => panic!("unexpected command variant"),
+        }
+
+        // Verify startup retry flags are honored alongside --config on `serve`.
+        let serve_with_retry = parse_serve(&[
+            "--config",
+            "/etc/veil-proxy/veil-proxy.toml",
+            "--handoff-socket",
+            "/var/lib/veil-proxy/handoff.sock",
+            "--startup-retry-attempts",
+            "12",
+            "--startup-retry-backoff-ms",
+            "1000",
+        ]);
+        assert!(validate_serve_config_flag_conflicts(&serve_with_retry).is_ok());
+        assert_eq!(serve_with_retry.startup_retry_attempts, 12);
+        assert_eq!(serve_with_retry.startup_retry_backoff_ms, 1000);
     }
 }

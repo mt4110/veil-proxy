@@ -14,6 +14,7 @@
 //!   (and `SystemDaemon --apply` additionally refuses non-root execution).
 
 use anyhow::{anyhow, Context, Result};
+use ring::digest::{digest, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
@@ -80,6 +81,10 @@ pub struct LaunchdProfileSpec {
     pub run_as_user: Option<String>,
     #[serde(default)]
     pub run_as_group: Option<String>,
+    #[serde(default)]
+    pub startup_retry_attempts: Option<u32>,
+    #[serde(default)]
+    pub startup_retry_backoff_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -230,6 +235,16 @@ pub fn validate_spec(spec: &LaunchdProfileSpec) -> Result<()> {
     if spec.throttle_interval_secs == 0 || spec.throttle_interval_secs > 300 {
         return Err(anyhow!("throttle_interval_secs must be in 1..=300"));
     }
+    if let Some(attempts) = spec.startup_retry_attempts {
+        if !(1..=60).contains(&attempts) {
+            return Err(anyhow!("startup_retry_attempts must be in 1..=60"));
+        }
+    }
+    if let Some(backoff_ms) = spec.startup_retry_backoff_ms {
+        if !(100..=30_000).contains(&backoff_ms) {
+            return Err(anyhow!("startup_retry_backoff_ms must be in 100..=30000"));
+        }
+    }
     for (name, path) in [
         ("binary_path", &spec.binary_path),
         ("config_path", &spec.config_path),
@@ -295,6 +310,14 @@ pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
     if let Some(uds) = &spec.l2_alert_uds {
         args.push("--l2-alert-uds".to_owned());
         args.push(uds.to_string_lossy().into_owned());
+    }
+    if let Some(attempts) = spec.startup_retry_attempts {
+        args.push("--startup-retry-attempts".to_owned());
+        args.push(attempts.to_string());
+    }
+    if let Some(backoff_ms) = spec.startup_retry_backoff_ms {
+        args.push("--startup-retry-backoff-ms".to_owned());
+        args.push(backoff_ms.to_string());
     }
     let args_xml: String = args
         .iter()
@@ -1937,6 +1960,1043 @@ pub fn uninstall_launch_agent(label: &str, apply: bool) -> Result<LaunchdActionR
     }
 }
 
+pub const SYSTEM_DAEMON_PACK_SCHEMA_VERSION: &str = "veil-systemdaemon-pack.v1";
+pub const SYSTEM_DAEMON_MANIFEST_FILE: &str = "migration-manifest.json";
+pub const SYSTEM_DAEMON_SHA256SUMS_FILE: &str = "SHA256SUMS";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SystemDaemonPackSpec {
+    pub label: String,
+    pub binary_path: PathBuf,
+    pub config_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub listen_addr: SocketAddr,
+    pub handoff_socket: PathBuf,
+    pub l2_alert_uds: Option<PathBuf>,
+    pub throttle_interval_secs: u32,
+    pub run_as_user: String,
+    pub run_as_group: String,
+    pub service_uid: u32,
+    pub service_gid: u32,
+    pub startup_retry_attempts: u32,
+    pub startup_retry_backoff_ms: u64,
+    pub fallback_launch_agent_label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemDaemonPrincipalSpec {
+    pub user: String,
+    pub group: String,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemDaemonSocketSpec {
+    pub socket_name: String,
+    pub listen_addr: String,
+    pub loopback_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemDaemonIsolatedPathsSpec {
+    pub binary_path: String,
+    pub config_path: String,
+    pub state_dir: String,
+    pub state_dir_mode: String,
+    pub log_dir: String,
+    pub log_dir_mode: String,
+    pub handoff_socket: String,
+    pub l2_alert_uds: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemDaemonAccountProvisioningSpec {
+    pub instructions: Vec<String>,
+    pub uid_gid_collision_precheck_commands: Vec<String>,
+    pub create_group_commands: Vec<String>,
+    pub create_user_commands: Vec<String>,
+    pub verify_account_commands: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemDaemonPreflightInstallSpec {
+    pub ordered_commands: Vec<String>,
+    pub readiness_probe_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemDaemonBootNetworkRetrySpec {
+    pub throttle_interval_secs: u32,
+    pub startup_retry_attempts: u32,
+    pub startup_retry_backoff_ms: u64,
+    pub run_at_load: bool,
+    pub keep_alive_successful_exit: bool,
+    pub loopback_socket_activation: bool,
+    pub specification: String,
+    pub verification_steps: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemDaemonRollbackSpec {
+    pub fallback_launch_agent_label: String,
+    pub atomic_uninstall_commands: Vec<String>,
+    pub zero_remnant_verification_commands: Vec<String>,
+    pub launch_agent_fallback_recovery_commands: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemDaemonMigrationManifest {
+    pub schema_version: String,
+    pub label: String,
+    pub plist_file: String,
+    pub target_install_path: String,
+    pub principal: SystemDaemonPrincipalSpec,
+    pub network_socket: SystemDaemonSocketSpec,
+    pub isolated_paths: SystemDaemonIsolatedPathsSpec,
+    pub account_provisioning: SystemDaemonAccountProvisioningSpec,
+    pub preflight_and_install: SystemDaemonPreflightInstallSpec,
+    pub boot_network_retry_spec: SystemDaemonBootNetworkRetrySpec,
+    pub uninstall_and_rollback: SystemDaemonRollbackSpec,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SystemDaemonPackBuildReport {
+    pub schema_version: String,
+    pub out_dir: String,
+    pub label: String,
+    pub plist_file: String,
+    pub manifest_file: String,
+    pub sha256sums_file: String,
+    pub files_sha256: Map<String, Value>,
+    pub validation: SystemDaemonPackValidationReport,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SystemDaemonPackValidationReport {
+    pub schema_version: String,
+    pub pack_dir: String,
+    pub label: String,
+    pub plist_valid: bool,
+    pub plutil_checked: bool,
+    pub plutil_ok: bool,
+    pub sha256sums_verified: bool,
+    pub checks_passed: Vec<String>,
+    pub errors: Vec<String>,
+    pub valid: bool,
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    hex::encode(digest(&SHA256, bytes).as_ref())
+}
+
+fn validate_daemon_service_uid_gid(uid: u32, gid: u32) -> Result<()> {
+    if !(200..=65533).contains(&uid) {
+        return Err(anyhow!(
+            "service_uid must be a dedicated non-root UID in 200..=65533 (got {uid})"
+        ));
+    }
+    if !(200..=65533).contains(&gid) {
+        return Err(anyhow!(
+            "service_gid must be a dedicated non-privileged GID in 200..=65533 (got {gid})"
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_safe_pack_out_dir(out_dir: &Path) -> Result<()> {
+    let s = out_dir
+        .to_str()
+        .ok_or_else(|| anyhow!("pack directory must be valid UTF-8"))?;
+    if contains_control_chars(s) {
+        return Err(anyhow!(
+            "pack directory contains forbidden control characters"
+        ));
+    }
+    if out_dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(anyhow!(
+            "pack directory must not contain `..` traversal components: {}",
+            out_dir.display()
+        ));
+    }
+    let forbidden_prefixes = ["/Library/LaunchDaemons", "/System"];
+    for prefix in forbidden_prefixes {
+        if out_dir == Path::new(prefix) || out_dir.starts_with(prefix) {
+            return Err(anyhow!(
+                "refusing to write SystemDaemon migration pack into protected system path {}",
+                out_dir.display()
+            ));
+        }
+    }
+    match fs::symlink_metadata(out_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(anyhow!(
+                    "refusing symlink or non-directory pack dir {}",
+                    out_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                let mut b = fs::DirBuilder::new();
+                b.recursive(true).mode(0o755);
+                b.create(out_dir)?;
+            }
+            #[cfg(not(unix))]
+            fs::create_dir_all(out_dir)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let meta = fs::symlink_metadata(out_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(anyhow!(
+            "refusing symlink or non-directory pack dir {}",
+            out_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Pre-production `SystemDaemon` migration pack builder and offline dry-run validator (`Lv 62`).
+///
+/// Generates a self-contained, auditable deployment bundle (`<label>.plist`,
+/// `migration-manifest.json`, and `SHA256SUMS`) into a caller-specified directory with ZERO
+/// mutations to `/Library/LaunchDaemons`, `launchctl`, or host user/group databases.
+pub struct SystemDaemonMigrationPack;
+
+impl SystemDaemonMigrationPack {
+    pub fn build(
+        spec: &SystemDaemonPackSpec,
+        out_dir: &Path,
+    ) -> Result<SystemDaemonPackBuildReport> {
+        build_system_daemon_migration_pack(spec, out_dir)
+    }
+
+    pub fn validate(dir: &Path) -> Result<SystemDaemonPackValidationReport> {
+        validate_system_daemon_migration_pack(dir)
+    }
+}
+
+pub fn build_system_daemon_migration_pack(
+    spec: &SystemDaemonPackSpec,
+    out_dir: &Path,
+) -> Result<SystemDaemonPackBuildReport> {
+    ensure_safe_pack_out_dir(out_dir)?;
+    validate_daemon_user(&spec.run_as_user)?;
+    validate_daemon_group(&spec.run_as_group)?;
+    validate_daemon_service_uid_gid(spec.service_uid, spec.service_gid)?;
+    if spec.state_dir == spec.log_dir {
+        return Err(anyhow!(
+            "SystemDaemon migration pack requires isolated distinct state_dir and log_dir"
+        ));
+    }
+    if !(1..=60).contains(&spec.startup_retry_attempts) {
+        return Err(anyhow!("startup_retry_attempts must be in 1..=60"));
+    }
+    if !(100..=30_000).contains(&spec.startup_retry_backoff_ms) {
+        return Err(anyhow!("startup_retry_backoff_ms must be in 100..=30000"));
+    }
+
+    let fallback_label = spec
+        .fallback_launch_agent_label
+        .clone()
+        .unwrap_or_else(|| "com.veil.proxy.hub".to_owned());
+    validate_veil_label(&fallback_label)?;
+
+    let plist_spec = LaunchdProfileSpec {
+        role: LaunchdRole::SystemDaemon,
+        label: spec.label.clone(),
+        binary_path: spec.binary_path.clone(),
+        config_path: spec.config_path.clone(),
+        state_dir: spec.state_dir.clone(),
+        log_dir: spec.log_dir.clone(),
+        listen_addr: spec.listen_addr,
+        handoff_socket: spec.handoff_socket.clone(),
+        l2_alert_uds: spec.l2_alert_uds.clone(),
+        throttle_interval_secs: spec.throttle_interval_secs,
+        run_as_user: Some(spec.run_as_user.clone()),
+        run_as_group: Some(spec.run_as_group.clone()),
+        startup_retry_attempts: Some(spec.startup_retry_attempts),
+        startup_retry_backoff_ms: Some(spec.startup_retry_backoff_ms),
+    };
+
+    let plist_xml = render_launchd_plist(&plist_spec)?;
+    let plist_file = format!("{}.plist", spec.label);
+    let plist_out_path = out_dir.join(&plist_file);
+    let pre_validation = validate_daemon_plist_bytes(plist_xml.as_bytes(), &plist_out_path)?;
+    if !pre_validation.valid {
+        return Err(anyhow!(
+            "generated SystemDaemon plist failed preflight validation: {}",
+            pre_validation.errors.join("; ")
+        ));
+    }
+
+    let target_install_path = system_launch_daemon_path(&spec.label)?
+        .display()
+        .to_string();
+    let user = &spec.run_as_user;
+    let group = &spec.run_as_group;
+    let uid = spec.service_uid;
+    let gid = spec.service_gid;
+    let state_dir_s = spec.state_dir.display().to_string();
+    let log_dir_s = spec.log_dir.display().to_string();
+    let bin_s = spec.binary_path.display().to_string();
+    let cfg_s = spec.config_path.display().to_string();
+    let handoff_s = spec.handoff_socket.display().to_string();
+    let l2_uds_s = spec.l2_alert_uds.as_ref().map(|p| p.display().to_string());
+    let listen_s = spec.listen_addr.to_string();
+    let health_url = format!("http://{listen_s}/healthz");
+
+    let mut zero_remnant_cmds = vec![
+        format!(
+            "! /bin/launchctl print system/{} >/dev/null 2>&1",
+            spec.label
+        ),
+        format!("test ! -e {target_install_path}"),
+        format!("sudo /bin/rm -f {handoff_s}"),
+        format!("test ! -S {handoff_s}"),
+    ];
+    if let Some(ref uds) = l2_uds_s {
+        zero_remnant_cmds.push(format!("sudo /bin/rm -f {uds}"));
+        zero_remnant_cmds.push(format!("test ! -S {uds}"));
+    }
+    zero_remnant_cmds.push(format!(
+        "! /usr/bin/pgrep -u {user} -f '{bin_s}' >/dev/null 2>&1"
+    ));
+
+    let manifest = SystemDaemonMigrationManifest {
+        schema_version: SYSTEM_DAEMON_PACK_SCHEMA_VERSION.to_owned(),
+        label: spec.label.clone(),
+        plist_file: plist_file.clone(),
+        target_install_path: target_install_path.clone(),
+        principal: SystemDaemonPrincipalSpec {
+            user: user.clone(),
+            group: group.clone(),
+            uid,
+            gid,
+        },
+        network_socket: SystemDaemonSocketSpec {
+            socket_name: "veil_proxy_http".to_owned(),
+            listen_addr: listen_s.clone(),
+            loopback_only: true,
+        },
+        isolated_paths: SystemDaemonIsolatedPathsSpec {
+            binary_path: bin_s.clone(),
+            config_path: cfg_s,
+            state_dir: state_dir_s.clone(),
+            state_dir_mode: "0700".to_owned(),
+            log_dir: log_dir_s.clone(),
+            log_dir_mode: "0700".to_owned(),
+            handoff_socket: handoff_s,
+            l2_alert_uds: l2_uds_s,
+        },
+        account_provisioning: SystemDaemonAccountProvisioningSpec {
+            instructions: vec![
+                format!(
+                    "Provision a non-login system daemon principal `{user}:{group}` ({uid}:{gid}) via `dscl` with `/usr/bin/false` shell and `/var/empty` home."
+                ),
+                "Do NOT use `sysadminctl -addUser` with an interactive login home or `admin` group membership; verify non-interactive status via `dscl` and `sysadminctl -secureTokenStatus`.".to_owned(),
+            ],
+            uid_gid_collision_precheck_commands: vec![
+                format!("! /usr/bin/dscl . -read /Users/{user} >/dev/null 2>&1"),
+                format!("! /usr/bin/dscl . -read /Groups/{group} >/dev/null 2>&1"),
+                format!(
+                    "! /usr/bin/dscl . -list /Users UniqueID | /usr/bin/awk '{{print $2}}' | /usr/bin/grep -qx '{uid}'"
+                ),
+                format!(
+                    "! /usr/bin/dscl . -list /Groups PrimaryGroupID | /usr/bin/awk '{{print $2}}' | /usr/bin/grep -qx '{gid}'"
+                ),
+            ],
+            create_group_commands: vec![
+                format!("sudo /usr/bin/dscl . -create /Groups/{group}"),
+                format!("sudo /usr/bin/dscl . -create /Groups/{group} PrimaryGroupID {gid}"),
+                format!("sudo /usr/bin/dscl . -create /Groups/{group} Password '*'"),
+                format!("sudo /usr/bin/dscl . -create /Groups/{group} RealName 'Veil Proxy Daemon Group'"),
+            ],
+            create_user_commands: vec![
+                format!("sudo /usr/bin/dscl . -create /Users/{user}"),
+                format!("sudo /usr/bin/dscl . -create /Users/{user} UniqueID {uid}"),
+                format!("sudo /usr/bin/dscl . -create /Users/{user} PrimaryGroupID {gid}"),
+                format!("sudo /usr/bin/dscl . -create /Users/{user} UserShell /usr/bin/false"),
+                format!("sudo /usr/bin/dscl . -create /Users/{user} NFSHomeDirectory /var/empty"),
+                format!("sudo /usr/bin/dscl . -create /Users/{user} Password '*'"),
+                format!("sudo /usr/bin/dscl . -create /Users/{user} IsHidden 1"),
+                format!("sudo /usr/bin/dscl . -create /Users/{user} RealName 'Veil Proxy SystemDaemon'"),
+            ],
+            verify_account_commands: vec![
+                format!("/usr/bin/id {user}"),
+                format!(
+                    "/usr/bin/dscl . -read /Users/{user} UniqueID PrimaryGroupID UserShell NFSHomeDirectory"
+                ),
+                format!("/usr/sbin/sysadminctl -secureTokenStatus {user} 2>&1 || true"),
+            ],
+        },
+        preflight_and_install: SystemDaemonPreflightInstallSpec {
+            ordered_commands: vec![
+                format!("sudo /usr/bin/install -d -o {user} -g {group} -m 0700 {state_dir_s}"),
+                format!("sudo /usr/bin/install -d -o {user} -g {group} -m 0700 {log_dir_s}"),
+                format!(
+                    "sudo /usr/bin/touch {state_dir_s}/.metadata_never_index {log_dir_s}/.metadata_never_index"
+                ),
+                format!("/usr/bin/plutil -lint {plist_file}"),
+                format!("sudo /bin/cp {plist_file} {target_install_path}"),
+                format!("sudo /usr/sbin/chown root:wheel {target_install_path}"),
+                format!("sudo /bin/chmod 0644 {target_install_path}"),
+                format!("sudo /bin/launchctl bootstrap system {target_install_path}"),
+                format!("sudo /bin/launchctl enable system/{}", spec.label),
+                format!("/usr/bin/curl -fsS --max-time 5 {health_url}"),
+            ],
+            readiness_probe_url: health_url.clone(),
+        },
+        boot_network_retry_spec: SystemDaemonBootNetworkRetrySpec {
+            throttle_interval_secs: spec.throttle_interval_secs,
+            startup_retry_attempts: spec.startup_retry_attempts,
+            startup_retry_backoff_ms: spec.startup_retry_backoff_ms,
+            run_at_load: true,
+            keep_alive_successful_exit: false,
+            loopback_socket_activation: true,
+            specification: format!(
+                "Two-tier pre-login boot resilience: (1) launchd binds loopback socket `veil_proxy_http` ({listen_s}) prior to user login; (2) `veil-proxy serve` retries transient early-boot startup errors up to {} attempts ({} ms backoff), backed by launchd `KeepAlive.SuccessfulExit=false` with `ThrottleInterval={}`s.",
+                spec.startup_retry_attempts,
+                spec.startup_retry_backoff_ms,
+                spec.throttle_interval_secs
+            ),
+            verification_steps: vec![
+                format!("/bin/launchctl print system/{} | /usr/bin/grep -E 'state =|runs ='", spec.label),
+                format!("sudo /bin/launchctl kickstart -kp system/{}", spec.label),
+                format!("/usr/bin/curl -fsS --max-time 5 {health_url}"),
+            ],
+        },
+        uninstall_and_rollback: SystemDaemonRollbackSpec {
+            fallback_launch_agent_label: fallback_label.clone(),
+            atomic_uninstall_commands: vec![
+                format!("sudo /bin/launchctl bootout system/{}", spec.label),
+                format!("sudo /bin/rm -f {target_install_path}"),
+            ],
+            zero_remnant_verification_commands: zero_remnant_cmds,
+            launch_agent_fallback_recovery_commands: vec![
+                format!(
+                    "/bin/launchctl bootstrap gui/$(/usr/bin/id -u) \"$HOME/Library/LaunchAgents/{fallback_label}.plist\""
+                ),
+                format!(
+                    "/bin/launchctl kickstart -kp gui/$(/usr/bin/id -u)/{fallback_label}"
+                ),
+                format!("/usr/bin/curl -fsS --max-time 5 {health_url}"),
+            ],
+        },
+    };
+
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    manifest_bytes.push(b'\n');
+
+    let plist_bytes = plist_xml.as_bytes();
+    let mut entries = vec![
+        (plist_file.clone(), sha256_hex_bytes(plist_bytes)),
+        (
+            SYSTEM_DAEMON_MANIFEST_FILE.to_owned(),
+            sha256_hex_bytes(&manifest_bytes),
+        ),
+    ];
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut sha256sums_content = String::new();
+    let mut files_sha256 = Map::new();
+    for (fname, digest_hex) in &entries {
+        sha256sums_content.push_str(&format!("{digest_hex}  {fname}\n"));
+        files_sha256.insert(fname.clone(), Value::String(digest_hex.clone()));
+    }
+
+    write_plist_atomic(&plist_out_path, plist_bytes)?;
+    write_plist_atomic(&out_dir.join(SYSTEM_DAEMON_MANIFEST_FILE), &manifest_bytes)?;
+    write_plist_atomic(
+        &out_dir.join(SYSTEM_DAEMON_SHA256SUMS_FILE),
+        sha256sums_content.as_bytes(),
+    )?;
+
+    let validation = validate_system_daemon_migration_pack(out_dir)?;
+    if !validation.valid {
+        return Err(anyhow!(
+            "SystemDaemon migration pack self-validation failed: {}",
+            validation.errors.join("; ")
+        ));
+    }
+
+    Ok(SystemDaemonPackBuildReport {
+        schema_version: SYSTEM_DAEMON_PACK_SCHEMA_VERSION.to_owned(),
+        out_dir: out_dir.display().to_string(),
+        label: spec.label.clone(),
+        plist_file,
+        manifest_file: SYSTEM_DAEMON_MANIFEST_FILE.to_owned(),
+        sha256sums_file: SYSTEM_DAEMON_SHA256SUMS_FILE.to_owned(),
+        files_sha256,
+        validation,
+    })
+}
+
+fn check_no_control_or_traversal_str(field: &str, val: &str, errors: &mut Vec<String>) {
+    if contains_control_chars(val) {
+        errors.push(format!("{field} contains forbidden control characters"));
+    }
+    if val.contains("..") {
+        errors.push(format!("{field} contains forbidden `..` sequence: {val}"));
+    }
+}
+
+/// Validate an existing pre-production `SystemDaemon` migration pack directory offline.
+pub fn validate_system_daemon_migration_pack(
+    dir: &Path,
+) -> Result<SystemDaemonPackValidationReport> {
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("stat migration pack directory {}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(anyhow!(
+            "refusing symlink or non-directory migration pack path {}",
+            dir.display()
+        ));
+    }
+    if dir == Path::new("/Library/LaunchDaemons") || dir.starts_with("/Library/LaunchDaemons") {
+        return Err(anyhow!(
+            "refusing live /Library/LaunchDaemons as pre-production migration pack directory"
+        ));
+    }
+
+    let mut checks_passed = Vec::new();
+    let mut errors = Vec::new();
+    let mut label = String::new();
+    let mut plist_valid = false;
+    let mut plutil_checked = false;
+    let mut plutil_ok = false;
+    let mut sha256sums_verified = false;
+
+    // 1. Inspect directory entries (reject symlinks/subdirectories/hidden tmp files)
+    let mut actual_files = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let emeta = fs::symlink_metadata(&path)?;
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            errors.push("pack directory contains non-UTF8 filename".to_owned());
+            continue;
+        };
+        if emeta.file_type().is_symlink() || !emeta.is_file() {
+            return Err(anyhow!(
+                "refusing symlink or non-regular entry in migration pack: {}",
+                path.display()
+            ));
+        }
+        if fname != SYSTEM_DAEMON_SHA256SUMS_FILE {
+            actual_files.insert(fname.to_owned());
+        }
+    }
+
+    // 2. Verify SHA256SUMS
+    let sums_path = dir.join(SYSTEM_DAEMON_SHA256SUMS_FILE);
+    let mut expected_hashes = std::collections::BTreeMap::new();
+    match read_regular_file_bounded(&sums_path, MAX_PLIST_BYTES) {
+        Ok(raw_sums) => match std::str::from_utf8(&raw_sums) {
+            Ok(sums_text) => {
+                let mut format_ok = true;
+                for (idx, line) in sums_text.lines().enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if contains_control_chars(line) {
+                        errors.push(format!(
+                            "SHA256SUMS line {} contains control chars",
+                            idx + 1
+                        ));
+                        format_ok = false;
+                        continue;
+                    }
+                    let Some((hash_hex, fname)) = line.split_once("  ") else {
+                        errors.push(format!(
+                            "malformed SHA256SUMS line {} (expected `<sha256>  <file>`)",
+                            idx + 1
+                        ));
+                        format_ok = false;
+                        continue;
+                    };
+                    if hash_hex.len() != 64
+                        || !hash_hex
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                    {
+                        errors.push(format!(
+                            "invalid lowercase SHA-256 hex digest in SHA256SUMS line {}",
+                            idx + 1
+                        ));
+                        format_ok = false;
+                        continue;
+                    }
+                    if fname.is_empty()
+                        || fname.contains('/')
+                        || fname.contains('\\')
+                        || fname.contains("..")
+                        || fname == SYSTEM_DAEMON_SHA256SUMS_FILE
+                    {
+                        errors.push(format!(
+                            "invalid filename `{fname}` in SHA256SUMS line {}",
+                            idx + 1
+                        ));
+                        format_ok = false;
+                        continue;
+                    }
+                    if expected_hashes
+                        .insert(fname.to_owned(), hash_hex.to_owned())
+                        .is_some()
+                    {
+                        errors.push(format!("duplicate filename `{fname}` in SHA256SUMS"));
+                        format_ok = false;
+                    }
+                }
+                if expected_hashes.is_empty() {
+                    errors.push("SHA256SUMS contains zero file entries".to_owned());
+                    format_ok = false;
+                }
+                let listed_files: std::collections::BTreeSet<String> =
+                    expected_hashes.keys().cloned().collect();
+                for extra in actual_files.difference(&listed_files) {
+                    errors.push(format!(
+                        "unverified extra file present in migration pack: {extra}"
+                    ));
+                    format_ok = false;
+                }
+                for (fname, expected_hex) in &expected_hashes {
+                    let fpath = dir.join(fname);
+                    match read_regular_file_bounded(&fpath, MAX_PLIST_BYTES) {
+                        Ok(fbytes) => {
+                            let actual_hex = sha256_hex_bytes(&fbytes);
+                            if &actual_hex != expected_hex {
+                                errors.push(format!(
+                                    "SHA-256 mismatch for `{fname}`: expected {expected_hex}, got {actual_hex}"
+                                ));
+                                format_ok = false;
+                            }
+                        }
+                        Err(e) => {
+                            errors
+                                .push(format!("missing or unreadable hashed file `{fname}`: {e}"));
+                            format_ok = false;
+                        }
+                    }
+                }
+                if format_ok {
+                    sha256sums_verified = true;
+                    checks_passed.push("sha256sums_integrity_ok".to_owned());
+                }
+            }
+            Err(e) => errors.push(format!("SHA256SUMS is not valid UTF-8: {e}")),
+        },
+        Err(e) => errors.push(format!("missing or invalid SHA256SUMS: {e}")),
+    }
+
+    // 3. Parse & validate migration-manifest.json
+    let manifest_path = dir.join(SYSTEM_DAEMON_MANIFEST_FILE);
+    let manifest_opt: Option<SystemDaemonMigrationManifest> =
+        match read_regular_file_bounded(&manifest_path, MAX_PLIST_BYTES) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    errors.push(format!("invalid migration-manifest.json: {e}"));
+                    None
+                }
+            },
+            Err(e) => {
+                errors.push(format!(
+                    "missing or unreadable migration-manifest.json: {e}"
+                ));
+                None
+            }
+        };
+
+    if let Some(ref m) = manifest_opt {
+        if m.schema_version == SYSTEM_DAEMON_PACK_SCHEMA_VERSION {
+            checks_passed.push(format!("manifest_schema_ok:{}", m.schema_version));
+        } else {
+            errors.push(format!(
+                "unsupported manifest schema_version `{}` (expected `{SYSTEM_DAEMON_PACK_SCHEMA_VERSION}`)",
+                m.schema_version
+            ));
+        }
+
+        label = m.label.clone();
+        if let Err(e) = validate_veil_label(&m.label) {
+            errors.push(e.to_string());
+        } else {
+            checks_passed.push(format!("manifest_label_ok:{}", m.label));
+        }
+
+        let expected_plist_file = format!("{}.plist", m.label);
+        if m.plist_file != expected_plist_file {
+            errors.push(format!(
+                "manifest plist_file `{}` does not match `{expected_plist_file}`",
+                m.plist_file
+            ));
+        }
+        let expected_target = format!("/Library/LaunchDaemons/{}.plist", m.label);
+        if m.target_install_path != expected_target {
+            errors.push(format!(
+                "manifest target_install_path `{}` does not match `{expected_target}`",
+                m.target_install_path
+            ));
+        }
+
+        if !expected_hashes.contains_key(SYSTEM_DAEMON_MANIFEST_FILE)
+            || !expected_hashes.contains_key(&m.plist_file)
+        {
+            errors.push(
+                "SHA256SUMS must cover both migration-manifest.json and <label>.plist".to_owned(),
+            );
+            sha256sums_verified = false;
+        }
+
+        // Principal validation
+        if let Err(e) = validate_daemon_user(&m.principal.user) {
+            errors.push(e.to_string());
+        }
+        if let Err(e) = validate_daemon_group(&m.principal.group) {
+            errors.push(e.to_string());
+        }
+        if let Err(e) = validate_daemon_service_uid_gid(m.principal.uid, m.principal.gid) {
+            errors.push(e.to_string());
+        } else {
+            checks_passed.push(format!(
+                "principal_least_privilege:{}:{}:{}:{}",
+                m.principal.user, m.principal.group, m.principal.uid, m.principal.gid
+            ));
+        }
+
+        // Socket validation
+        match m.network_socket.listen_addr.parse::<SocketAddr>() {
+            Ok(addr)
+                if addr.ip().is_loopback()
+                    && addr.port() != 0
+                    && m.network_socket.loopback_only =>
+            {
+                checks_passed.push(format!("manifest_loopback_socket:{addr}"));
+            }
+            _ => errors.push(format!(
+                "manifest network_socket must be loopback-only with non-zero port (got `{}`)",
+                m.network_socket.listen_addr
+            )),
+        }
+
+        // Isolated paths validation
+        for (pname, pstr) in [
+            ("binary_path", m.isolated_paths.binary_path.as_str()),
+            ("config_path", m.isolated_paths.config_path.as_str()),
+            ("state_dir", m.isolated_paths.state_dir.as_str()),
+            ("log_dir", m.isolated_paths.log_dir.as_str()),
+            ("handoff_socket", m.isolated_paths.handoff_socket.as_str()),
+        ] {
+            if let Err(e) = validate_safe_absolute_path(pname, Path::new(pstr)) {
+                errors.push(e.to_string());
+            }
+        }
+        if let Some(ref uds) = m.isolated_paths.l2_alert_uds {
+            if let Err(e) = validate_safe_absolute_path("l2_alert_uds", Path::new(uds)) {
+                errors.push(e.to_string());
+            }
+        }
+        if m.isolated_paths.state_dir == m.isolated_paths.log_dir {
+            errors.push("isolated_paths.state_dir and log_dir must be distinct".to_owned());
+        }
+        if m.isolated_paths.state_dir_mode != "0700" || m.isolated_paths.log_dir_mode != "0700" {
+            errors.push(
+                "isolated_paths state_dir_mode and log_dir_mode must both be `0700`".to_owned(),
+            );
+        } else {
+            checks_passed.push("isolated_0700_dirs_ok".to_owned());
+        }
+
+        // Zero `..` or control chars across all commands & instructions
+        for (section, list) in [
+            ("account.instructions", &m.account_provisioning.instructions),
+            (
+                "account.precheck",
+                &m.account_provisioning.uid_gid_collision_precheck_commands,
+            ),
+            (
+                "account.create_group",
+                &m.account_provisioning.create_group_commands,
+            ),
+            (
+                "account.create_user",
+                &m.account_provisioning.create_user_commands,
+            ),
+            (
+                "account.verify",
+                &m.account_provisioning.verify_account_commands,
+            ),
+            (
+                "preflight_and_install",
+                &m.preflight_and_install.ordered_commands,
+            ),
+            (
+                "boot_retry.verification",
+                &m.boot_network_retry_spec.verification_steps,
+            ),
+            (
+                "rollback.uninstall",
+                &m.uninstall_and_rollback.atomic_uninstall_commands,
+            ),
+            (
+                "rollback.zero_remnant",
+                &m.uninstall_and_rollback.zero_remnant_verification_commands,
+            ),
+            (
+                "rollback.fallback",
+                &m.uninstall_and_rollback
+                    .launch_agent_fallback_recovery_commands,
+            ),
+        ] {
+            if list.is_empty() {
+                errors.push(format!("manifest section `{section}` must not be empty"));
+            }
+            for item in list {
+                check_no_control_or_traversal_str(section, item, &mut errors);
+            }
+        }
+        check_no_control_or_traversal_str(
+            "boot_retry.specification",
+            &m.boot_network_retry_spec.specification,
+            &mut errors,
+        );
+        check_no_control_or_traversal_str(
+            "preflight.readiness_probe_url",
+            &m.preflight_and_install.readiness_probe_url,
+            &mut errors,
+        );
+
+        // Account provisioning checks (`dscl` + UID/GID collision precheck + `sysadminctl` guidance)
+        let has_uid_precheck = m
+            .account_provisioning
+            .uid_gid_collision_precheck_commands
+            .iter()
+            .any(|c| c.contains("UniqueID") && c.contains(&m.principal.uid.to_string()));
+        let has_gid_precheck = m
+            .account_provisioning
+            .uid_gid_collision_precheck_commands
+            .iter()
+            .any(|c| c.contains("PrimaryGroupID") && c.contains(&m.principal.gid.to_string()));
+        let has_dscl_user = m
+            .account_provisioning
+            .create_user_commands
+            .iter()
+            .any(|c| c.contains("dscl") && c.contains(&format!("/Users/{}", m.principal.user)));
+        let has_sysadminctl_ref = m
+            .account_provisioning
+            .instructions
+            .iter()
+            .chain(m.account_provisioning.verify_account_commands.iter())
+            .any(|c| c.contains("sysadminctl"));
+        if has_uid_precheck && has_gid_precheck && has_dscl_user && has_sysadminctl_ref {
+            checks_passed.push("account_provisioning_dry_run_ok".to_owned());
+        } else {
+            errors.push(
+                "account_provisioning missing dscl creation, sysadminctl guidance, or UID/GID collision precheck"
+                    .to_owned(),
+            );
+        }
+
+        // Ordered preflight & install checks
+        let cmds = &m.preflight_and_install.ordered_commands;
+        let idx_plutil = cmds.iter().position(|c| c.contains("plutil -lint"));
+        let idx_chown = cmds.iter().position(|c| c.contains("chown root:wheel"));
+        let idx_chmod = cmds.iter().position(|c| c.contains("chmod 0644"));
+        let idx_bootstrap = cmds
+            .iter()
+            .position(|c| c.contains("launchctl bootstrap system") && c.contains(&expected_target));
+        let idx_probe = cmds.iter().position(|c| c.contains("/healthz"));
+        match (idx_plutil, idx_chown, idx_chmod, idx_bootstrap, idx_probe) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e)) if a < b && b < c && c < d && d < e => {
+                checks_passed.push("ordered_preflight_and_install_ok".to_owned());
+            }
+            _ => errors.push(
+                "preflight_and_install.ordered_commands must run `plutil -lint` -> `chown root:wheel` -> `chmod 0644` -> `launchctl bootstrap system` -> `/healthz` probe in order"
+                    .to_owned(),
+            ),
+        }
+
+        // Boot network retry spec checks
+        let br = &m.boot_network_retry_spec;
+        if (1..=300).contains(&br.throttle_interval_secs)
+            && (1..=60).contains(&br.startup_retry_attempts)
+            && (100..=30_000).contains(&br.startup_retry_backoff_ms)
+            && br.run_at_load
+            && !br.keep_alive_successful_exit
+            && br.loopback_socket_activation
+        {
+            checks_passed.push("boot_network_retry_spec_ok".to_owned());
+        } else {
+            errors.push("invalid boot_network_retry_spec bounds or flags".to_owned());
+        }
+
+        // Rollback & bootout verification checks
+        if let Err(e) = validate_veil_label(&m.uninstall_and_rollback.fallback_launch_agent_label) {
+            errors.push(format!("invalid fallback_launch_agent_label: {e}"));
+        }
+        let expected_bootout = format!("launchctl bootout system/{}", m.label);
+        let has_bootout = m
+            .uninstall_and_rollback
+            .atomic_uninstall_commands
+            .iter()
+            .any(|c| c.contains(&expected_bootout));
+        let has_plist_rm = m
+            .uninstall_and_rollback
+            .atomic_uninstall_commands
+            .iter()
+            .any(|c| c.contains("rm -f") && c.contains(&expected_target));
+        let has_sock_remnant_check = m
+            .uninstall_and_rollback
+            .zero_remnant_verification_commands
+            .iter()
+            .any(|c| c.contains(&m.isolated_paths.handoff_socket));
+        let has_pid_remnant_check = m
+            .uninstall_and_rollback
+            .zero_remnant_verification_commands
+            .iter()
+            .any(|c| c.contains("pgrep") && c.contains(&m.principal.user));
+        let has_agent_fallback = m
+            .uninstall_and_rollback
+            .launch_agent_fallback_recovery_commands
+            .iter()
+            .any(|c| {
+                c.contains("launchctl bootstrap gui/")
+                    && c.contains(&m.uninstall_and_rollback.fallback_launch_agent_label)
+            });
+        if has_bootout
+            && has_plist_rm
+            && has_sock_remnant_check
+            && has_pid_remnant_check
+            && has_agent_fallback
+        {
+            checks_passed.push("atomic_bootout_and_rollback_ok".to_owned());
+        } else {
+            errors.push(
+                "uninstall_and_rollback missing `launchctl bootout system/<label>`, plist removal, socket/PID zero-remnant check, or LaunchAgent fallback recovery"
+                    .to_owned(),
+            );
+        }
+
+        // 4. Validate `<label>.plist` strictly via `validate_plist_file_for_domain` + cross-check with manifest
+        let plist_path = dir.join(&m.plist_file);
+        match validate_plist_file_for_domain(&plist_path, LaunchdDomain::SystemDaemon) {
+            Ok(prep) => {
+                plist_valid = prep.valid;
+                plutil_checked = prep.plutil_checked;
+                plutil_ok = prep.plutil_ok;
+                if !prep.valid {
+                    for perr in prep.errors {
+                        errors.push(format!("plist: {perr}"));
+                    }
+                } else {
+                    checks_passed.push("daemon_plist_strict_valid".to_owned());
+                }
+                if prep.label != m.label {
+                    errors.push(format!(
+                        "plist Label `{}` does not match manifest label `{}`",
+                        prep.label, m.label
+                    ));
+                    plist_valid = false;
+                }
+                if let Ok(pbytes) = read_regular_file_bounded(&plist_path, MAX_PLIST_BYTES) {
+                    if let Ok(ptext) = std::str::from_utf8(&pbytes) {
+                        if let Ok(pval) = parse_xml_plist_to_json(ptext) {
+                            if let Some(dict) = pval.as_object() {
+                                if dict.get("UserName").and_then(Value::as_str)
+                                    != Some(m.principal.user.as_str())
+                                {
+                                    errors.push(
+                                        "plist UserName does not match manifest principal.user"
+                                            .to_owned(),
+                                    );
+                                    plist_valid = false;
+                                }
+                                if dict.get("GroupName").and_then(Value::as_str)
+                                    != Some(m.principal.group.as_str())
+                                {
+                                    errors.push(
+                                        "plist GroupName does not match manifest principal.group"
+                                            .to_owned(),
+                                    );
+                                    plist_valid = false;
+                                }
+                                if dict.get("WorkingDirectory").and_then(Value::as_str)
+                                    != Some(m.isolated_paths.state_dir.as_str())
+                                {
+                                    errors.push(
+                                        "plist WorkingDirectory does not match manifest isolated_paths.state_dir"
+                                            .to_owned(),
+                                    );
+                                    plist_valid = false;
+                                }
+                                if dict.get("ThrottleInterval").and_then(Value::as_i64)
+                                    != Some(i64::from(
+                                        m.boot_network_retry_spec.throttle_interval_secs,
+                                    ))
+                                {
+                                    errors.push(
+                                        "plist ThrottleInterval does not match manifest boot_network_retry_spec"
+                                            .to_owned(),
+                                    );
+                                    plist_valid = false;
+                                }
+                                let args: Vec<&str> = dict
+                                    .get("ProgramArguments")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                                    .unwrap_or_default();
+                                let expected_attempts =
+                                    m.boot_network_retry_spec.startup_retry_attempts.to_string();
+                                let expected_backoff = m
+                                    .boot_network_retry_spec
+                                    .startup_retry_backoff_ms
+                                    .to_string();
+                                let has_retry_args = args.windows(2).any(|w| {
+                                    w[0] == "--startup-retry-attempts" && w[1] == expected_attempts
+                                }) && args.windows(2).any(|w| {
+                                    w[0] == "--startup-retry-backoff-ms" && w[1] == expected_backoff
+                                });
+                                if !has_retry_args {
+                                    errors.push(
+                                        "plist ProgramArguments missing matching `--startup-retry-attempts` / `--startup-retry-backoff-ms`"
+                                            .to_owned(),
+                                    );
+                                    plist_valid = false;
+                                } else {
+                                    checks_passed.push("plist_boot_retry_args_matched".to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("failed to validate plist `{}`: {e}", m.plist_file)),
+        }
+    }
+
+    let valid = errors.is_empty() && sha256sums_verified && plist_valid;
+    Ok(SystemDaemonPackValidationReport {
+        schema_version: SYSTEM_DAEMON_PACK_SCHEMA_VERSION.to_owned(),
+        pack_dir: dir.display().to_string(),
+        label,
+        plist_valid,
+        plutil_checked,
+        plutil_ok,
+        sha256sums_verified,
+        checks_passed,
+        errors,
+        valid,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1955,6 +3015,8 @@ mod tests {
             throttle_interval_secs: 2,
             run_as_user: None,
             run_as_group: None,
+            startup_retry_attempts: None,
+            startup_retry_backoff_ms: None,
         }
     }
 
@@ -1972,6 +3034,8 @@ mod tests {
             throttle_interval_secs: 2,
             run_as_user: Some("_veilproxy".to_owned()),
             run_as_group: Some("_veilproxy".to_owned()),
+            startup_retry_attempts: None,
+            startup_retry_backoff_ms: None,
         }
     }
 
@@ -2829,5 +3893,113 @@ mod tests {
         assert_eq!(rc, 0);
         assert!(read_regular_file_bounded(&fifo_path, MAX_PLIST_BYTES).is_err());
         assert!(validate_plist_file(&fifo_path).is_err());
+    }
+
+    fn sample_pack_spec(root: &Path) -> SystemDaemonPackSpec {
+        SystemDaemonPackSpec {
+            label: "com.veil.proxy.daemon".to_owned(),
+            binary_path: PathBuf::from("/usr/local/bin/veil-proxy"),
+            config_path: root.join("etc/veil-proxy.toml"),
+            state_dir: root.join("var/lib/veil-proxy"),
+            log_dir: root.join("var/log/veil-proxy"),
+            listen_addr: "127.0.0.1:18080".parse().unwrap(),
+            handoff_socket: root.join("var/lib/veil-proxy/handoff.sock"),
+            l2_alert_uds: Some(root.join("var/lib/veil-proxy/l2-alerts.sock")),
+            throttle_interval_secs: 5,
+            run_as_user: "_veilproxy".to_owned(),
+            run_as_group: "_veilproxy".to_owned(),
+            service_uid: 397,
+            service_gid: 397,
+            startup_retry_attempts: 12,
+            startup_retry_backoff_ms: 1000,
+            fallback_launch_agent_label: Some("com.veil.proxy.hub".to_owned()),
+        }
+    }
+
+    #[test]
+    fn lv62_builds_and_validates_system_daemon_migration_pack_and_rejects_tampering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("migration-pack");
+        let spec = sample_pack_spec(tmp.path());
+
+        let report = SystemDaemonMigrationPack::build(&spec, &out_dir).unwrap();
+        assert_eq!(report.schema_version, SYSTEM_DAEMON_PACK_SCHEMA_VERSION);
+        assert!(report.validation.valid, "{:?}", report.validation.errors);
+        assert!(report.validation.sha256sums_verified);
+        assert!(report.validation.plist_valid);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(report.validation.plutil_checked);
+            assert!(report.validation.plutil_ok);
+        }
+
+        // Verify exact generated bundle files exist with zero tmp remnants.
+        let plist_path = out_dir.join("com.veil.proxy.daemon.plist");
+        let manifest_path = out_dir.join(SYSTEM_DAEMON_MANIFEST_FILE);
+        let sums_path = out_dir.join(SYSTEM_DAEMON_SHA256SUMS_FILE);
+        assert!(plist_path.is_file());
+        assert!(manifest_path.is_file());
+        assert!(sums_path.is_file());
+
+        // Standalone validator succeeds cleanly.
+        let vrep = validate_system_daemon_migration_pack(&out_dir).unwrap();
+        assert!(vrep.valid, "{:?}", vrep.errors);
+
+        // 1. Privileged principals & protected output paths must be rejected at build time.
+        let mut root_spec = spec.clone();
+        root_spec.run_as_user = "root".to_owned();
+        assert!(SystemDaemonMigrationPack::build(&root_spec, &tmp.path().join("p1")).is_err());
+
+        let mut uid0_spec = spec.clone();
+        uid0_spec.service_uid = 0;
+        assert!(SystemDaemonMigrationPack::build(&uid0_spec, &tmp.path().join("p2")).is_err());
+
+        let mut gid80_spec = spec.clone();
+        gid80_spec.service_gid = 80;
+        assert!(SystemDaemonMigrationPack::build(&gid80_spec, &tmp.path().join("p3")).is_err());
+
+        assert!(
+            SystemDaemonMigrationPack::build(&spec, Path::new("/Library/LaunchDaemons")).is_err()
+        );
+
+        // 2. Tampering with plist bytes without updating SHA256SUMS must fail validation.
+        let orig_plist = fs::read_to_string(&plist_path).unwrap();
+        let tampered_plist = orig_plist.replace(
+            "<key>ThrottleInterval</key><integer>5</integer>",
+            "<key>ThrottleInterval</key><integer>10</integer>",
+        );
+        fs::write(&plist_path, &tampered_plist).unwrap();
+        let bad_hash_rep = validate_system_daemon_migration_pack(&out_dir).unwrap();
+        assert!(!bad_hash_rep.valid);
+        assert!(!bad_hash_rep.sha256sums_verified);
+        fs::write(&plist_path, &orig_plist).unwrap();
+
+        // 3. Injecting an unverified extra file into pack directory must fail validation.
+        let rogue_file = out_dir.join("rogue.sh");
+        fs::write(&rogue_file, b"echo evil\n").unwrap();
+        let extra_rep = validate_system_daemon_migration_pack(&out_dir).unwrap();
+        assert!(!extra_rep.valid);
+        assert!(extra_rep
+            .errors
+            .iter()
+            .any(|e| e.contains("unverified extra file")));
+        fs::remove_file(&rogue_file).unwrap();
+
+        // 4. Removing `bootout` rollback command (even with re-computed SHA256SUMS) must fail validation.
+        let orig_manifest = fs::read(&manifest_path).unwrap();
+        let mut m: SystemDaemonMigrationManifest = serde_json::from_slice(&orig_manifest).unwrap();
+        m.uninstall_and_rollback.atomic_uninstall_commands =
+            vec!["sudo /bin/rm -f /Library/LaunchDaemons/com.veil.proxy.daemon.plist".to_owned()];
+        let mutated_manifest = serde_json::to_vec_pretty(&m).unwrap();
+        fs::write(&manifest_path, &mutated_manifest).unwrap();
+        let recomputed_sums = format!(
+            "{}  com.veil.proxy.daemon.plist\n{}  migration-manifest.json\n",
+            sha256_hex_bytes(orig_plist.as_bytes()),
+            sha256_hex_bytes(&mutated_manifest),
+        );
+        fs::write(&sums_path, recomputed_sums).unwrap();
+        let no_bootout_rep = validate_system_daemon_migration_pack(&out_dir).unwrap();
+        assert!(!no_bootout_rep.valid);
+        assert!(no_bootout_rep.errors.iter().any(|e| e.contains("bootout")));
     }
 }

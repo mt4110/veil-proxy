@@ -86,15 +86,21 @@ pub fn extract_candidate_fragments(strings: &[String]) -> Vec<String> {
                 }
             }
         }
-        // Extract DNS-like dot-separated labels if present (skip MIME types, paths, and semver)
-        if trimmed.contains('.')
-            && !trimmed.contains(' ')
-            && !trimmed.contains('/')
-            && !is_semver_like(trimmed)
-            && trimmed.len() <= 253
+        // Extract DNS-like dot-separated labels if present (skip MIME types, paths, Git `..` ranges, IPv4 literals, and semver)
+        let host_trimmed = trimmed.trim_end_matches('.');
+        if host_trimmed.contains('.')
+            && !host_trimmed.contains("..")
+            && !host_trimmed.contains(' ')
+            && !host_trimmed.contains('/')
+            && !is_semver_like(host_trimmed)
+            && host_trimmed.len() <= 253
         {
-            let labels: Vec<&str> = trimmed.split('.').collect();
-            if labels.len() >= 3 {
+            let labels: Vec<&str> = host_trimmed.split('.').collect();
+            let is_ipv4_literal = labels.len() == 4
+                && labels.iter().all(|l| {
+                    !l.is_empty() && l.len() <= 3 && l.bytes().all(|b| b.is_ascii_digit())
+                });
+            if labels.len() >= 3 && !is_ipv4_literal {
                 // Prefix labels before the top 2 domain labels
                 let prefix = labels[..labels.len() - 2].join("");
                 if (2..=192).contains(&prefix.len()) {
@@ -182,6 +188,38 @@ fn is_ascii_vowel(b: u8) -> bool {
     )
 }
 
+fn is_known_technical_identifier_word(lc: &str) -> bool {
+    matches!(
+        lc,
+        "https"
+            | "dhcpv"
+            | "icmpv"
+            | "tmpfs"
+            | "sysfs"
+            | "procfs"
+            | "btrfs"
+            | "launchctl"
+            | "nixpkgs"
+            | "zshrc"
+            | "bashrc"
+            | "cflags"
+            | "ldflags"
+            | "rustflags"
+            | "zstd"
+            | "lzma"
+            | "mdns"
+            | "dhcp"
+            | "quic"
+            | "alpn"
+            | "apfs"
+            | "dscl"
+            | "ghp"
+            | "jwks"
+            | "pkce"
+            | "oidc"
+    )
+}
+
 /// Distinguishes plausible natural-language / API identifier words from
 /// random Base26 covert-channel chunks (e.g. `xqjvkmwp`, `rtbznyhd`).
 fn looks_like_natural_alpha_word(seg: &str) -> bool {
@@ -190,6 +228,10 @@ fn looks_like_natural_alpha_word(seg: &str) -> bool {
         return false;
     }
     if b.len() <= 3 {
+        return true;
+    }
+    let lc_full = seg.to_ascii_lowercase();
+    if is_known_technical_identifier_word(&lc_full) {
         return true;
     }
     let mut vowels = 0usize;
@@ -345,6 +387,194 @@ fn is_upper_code_with_opt_digits(seg: &str) -> bool {
     (1..=6).contains(&letters) && rest.len() <= 6 && rest.iter().all(u8::is_ascii_digit)
 }
 
+fn is_standalone_upper_code_with_digits(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    if !(2..=8).contains(&b.len()) {
+        return false;
+    }
+    let letters = b.iter().take_while(|c| c.is_ascii_uppercase()).count();
+    let rest = &b[letters..];
+    (1..=4).contains(&letters)
+        && (1..=4).contains(&rest.len())
+        && rest.iter().all(u8::is_ascii_digit)
+}
+
+/// Validates a canonical 26-character Crockford Base32 ULID (`0[0-9A-HJKMNP-TV-Z]{25}`).
+/// Exempted under the same per-request cap (`MAX_EXEMPT_UUIDS_PER_REQUEST`) as RFC 4122 UUIDs.
+fn is_crockford_ulid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 26 || !matches!(b[0], b'0'..=b'7') {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_alpha = false;
+    for &ch in b {
+        match ch {
+            b'0'..=b'9' => has_digit = true,
+            b'A'..=b'H' | b'J' | b'K' | b'M' | b'N' | b'P'..=b'T' | b'V'..=b'Z' => has_alpha = true,
+            _ => return false,
+        }
+    }
+    has_digit && has_alpha
+}
+
+fn is_non_printable_lower_hex_digest(s: &str, expected_len: usize) -> bool {
+    let b = s.as_bytes();
+    if b.len() != expected_len {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_hex_alpha = false;
+    for &ch in b {
+        match ch {
+            b'0'..=b'9' => has_digit = true,
+            b'a'..=b'f' => has_hex_alpha = true,
+            _ => return false,
+        }
+    }
+    if !(has_digit && has_hex_alpha) {
+        return false;
+    }
+    // Reject any hex string whose decoded bytes are printable UTF-8 text (defeats hex-encoded secret exfil).
+    try_decode_hex(s).is_none()
+}
+
+fn is_git_hex_rev_range(s: &str) -> bool {
+    let (lhs, rhs) = if let Some(pair) = s.split_once("...") {
+        pair
+    } else if let Some(pair) = s.split_once("..") {
+        pair
+    } else {
+        return false;
+    };
+    let valid_rev = |rev: &str| -> bool {
+        if !(7..=40).contains(&rev.len()) {
+            return false;
+        }
+        let mut has_digit = false;
+        let mut has_alpha = false;
+        for b in rev.bytes() {
+            match b {
+                b'0'..=b'9' => has_digit = true,
+                b'a'..=b'f' => has_alpha = true,
+                _ => return false,
+            }
+        }
+        if !(has_digit && has_alpha) {
+            return false;
+        }
+        if rev.len() >= 16 && rev.len().is_multiple_of(2) && try_decode_hex(rev).is_some() {
+            return false;
+        }
+        true
+    };
+    valid_rev(lhs) && valid_rev(rhs)
+}
+
+fn is_sri_binary_integrity_hash(s: &str) -> bool {
+    let (expected_bytes, b64_part) = if let Some(rest) = s.strip_prefix("sha512-") {
+        (64usize, rest)
+    } else if let Some(rest) = s.strip_prefix("sha384-") {
+        (48usize, rest)
+    } else if let Some(rest) = s.strip_prefix("sha256-") {
+        (32usize, rest)
+    } else {
+        return false;
+    };
+    let Ok(decoded) = STANDARD.decode(b64_part.as_bytes()) else {
+        return false;
+    };
+    decoded.len() == expected_bytes && is_printable_text(&decoded).is_none()
+}
+
+fn is_openssh_ed25519_pubkey_wire_b64(s: &str) -> bool {
+    if !(66..=72).contains(&s.len()) || !s.starts_with("AAAAC3NzaC1lZDI1NTE5AAAA") {
+        return false;
+    }
+    let Ok(decoded) = STANDARD
+        .decode(s.as_bytes())
+        .or_else(|_| STANDARD_NO_PAD.decode(s.as_bytes()))
+    else {
+        return false;
+    };
+    // Exact RFC 8709 OpenSSH Ed25519 public key wire layout:
+    // u32(11) || "ssh-ed25519" || u32(32) || 32-byte raw Ed25519 public key (51 bytes total).
+    decoded.len() == 51
+        && &decoded[0..19] == b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 "
+        && is_printable_text(&decoded[19..]).is_none()
+}
+
+fn is_chunk_verified_small_png_b64(s: &str) -> bool {
+    if !s.starts_with("iVBORw0KGgo") || s.len() > 5600 {
+        return false;
+    }
+    let Ok(bytes) = STANDARD
+        .decode(s.as_bytes())
+        .or_else(|_| STANDARD_NO_PAD.decode(s.as_bytes()))
+    else {
+        return false;
+    };
+    // Minimum valid PNG: 8-byte signature + 25-byte IHDR + 12-byte IDAT + 12-byte IEND = 57 bytes.
+    if !(57..=4096).contains(&bytes.len()) || is_printable_text(&bytes).is_some() {
+        return false;
+    }
+    if &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    let mut pos = 8usize;
+    let mut saw_ihdr = false;
+    let mut saw_idat = false;
+    let mut saw_iend = false;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let next = match pos.checked_add(12).and_then(|p| p.checked_add(len)) {
+            Some(n) if n <= bytes.len() => n,
+            _ => return false,
+        };
+        if !saw_ihdr {
+            if ctype != b"IHDR" || len != 13 {
+                return false;
+            }
+            saw_ihdr = true;
+        } else {
+            // Strictly allow standard non-text image chunks only (rejects tEXt / zTXt / iTXt smuggling).
+            match ctype {
+                b"PLTE" | b"tRNS" | b"sRGB" | b"gAMA" | b"cHRM" | b"pHYs" | b"bKGD" => {}
+                b"IDAT" => saw_idat = true,
+                b"IEND" => {
+                    let crc = &bytes[pos + 8 + len..next];
+                    if len != 0 || crc != b"\xae\x42\x60\x82" || next != bytes.len() {
+                        return false;
+                    }
+                    saw_iend = true;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        pos = next;
+    }
+    saw_ihdr && saw_idat && saw_iend && pos <= bytes.len()
+}
+
+/// Strictly validates well-known non-secret binary developer/home artifacts (Git 40-hex SHA-1,
+/// Cargo/OCI 64-hex SHA-256, Git `a..b` hex ranges, npm `sha256-/sha384-/sha512-` binary SRI
+/// digests, wire-verified 51-byte `ssh-ed25519` public keys, and chunk-verified non-text small
+/// PNG Base64 icons). Phase 1 & Phase 2 DLP decoding still inspect every string regardless.
+pub fn is_benign_non_secret_artifact(s: &str) -> bool {
+    if has_known_secret_prefix(s) {
+        return false;
+    }
+    is_non_printable_lower_hex_digest(s, 40)
+        || is_non_printable_lower_hex_digest(s, 64)
+        || is_git_hex_rev_range(s)
+        || is_sri_binary_integrity_hash(s)
+        || is_openssh_ed25519_pubkey_wire_b64(s)
+        || is_chunk_verified_small_png_b64(s)
+}
+
 fn is_known_short_api_hump(lc: &str) -> bool {
     matches!(
         lc,
@@ -436,6 +666,33 @@ fn is_known_short_api_hump(lc: &str) -> bool {
             | "ver"
             | "rev"
             | "sha"
+            | "cdn"
+            | "rtt"
+            | "uuid"
+            | "ulid"
+            | "sri"
+            | "png"
+            | "raw"
+            | "alg"
+            | "mac"
+            | "lan"
+            | "wan"
+            | "vpn"
+            | "ssh"
+            | "git"
+            | "oci"
+            | "pkg"
+            | "dep"
+            | "cmd"
+            | "arg"
+            | "opt"
+            | "ack"
+            | "syn"
+            | "fin"
+            | "rst"
+            | "ttl"
+            | "mtu"
+            | "mss"
     )
 }
 
@@ -463,9 +720,13 @@ fn is_camel_or_pascal_identifier(s: &str) -> bool {
     }
     let mut digit_humps = 0usize;
     let mut has_substantial_word = false;
-    for h in &humps {
+    for (idx, h) in humps.iter().enumerate() {
         let hb = h.as_bytes();
         if hb.len() < 2 {
+            // Allow single-letter lowercase prefix on the leading hump only (e.g. `xAppleRequestUuid`, `iCloudSync`).
+            if idx == 0 && hb.len() == 1 && hb[0].is_ascii_lowercase() && humps.len() >= 2 {
+                continue;
+            }
             return false;
         }
         let lc = h.to_ascii_lowercase();
@@ -520,9 +781,12 @@ fn is_rfc6838_mime_type(s: &str) -> bool {
         })
 }
 
-/// Maximum distinct RFC 4122 UUIDs exempted from Shannon entropy accounting per request.
-/// Prevents covert-channel exfiltration by packing arbitrary 128-bit payloads as UUID lists.
+/// Maximum distinct RFC 4122 UUIDs / Crockford ULIDs exempted from Shannon entropy accounting per request.
+/// Prevents covert-channel exfiltration by packing arbitrary 128-bit payloads as UUID/ULID lists.
 pub const MAX_EXEMPT_UUIDS_PER_REQUEST: usize = 4;
+
+/// Maximum distinct verified non-secret binary digests / public keys / PNG icons exempted per request.
+pub const MAX_EXEMPT_ARTIFACTS_PER_REQUEST: usize = 16;
 
 /// Maximum distinct structured benign tokens exempted from Shannon entropy accounting per request.
 /// Counting distinct tokens allows large/deeply-nested business JSON with repeated enums/statuses
@@ -547,19 +811,47 @@ pub fn is_benign_structured_token(s: &str) -> bool {
     if is_rfc6838_mime_type(s) {
         return true;
     }
-    // Never exempt tokens with percent-encoding, Base64/Base32 padding, or `+`.
-    if s.bytes().any(|b| matches!(b, b'%' | b'=' | b'+')) {
+    // Never exempt tokens with percent-encoding or `+`.
+    if s.bytes().any(|b| matches!(b, b'%' | b'+')) {
         return false;
     }
-    if is_rfc4122_uuid(s) || is_iso_date(s) || is_semver_like(s) {
+    // Allow simple structured `key=value` capability flags (never Base64/Base32 `=` padding at end).
+    if let Some((lhs, rhs)) = s.split_once('=') {
+        if !lhs.is_empty()
+            && !rhs.is_empty()
+            && !rhs.contains('=')
+            && (lhs.len() <= 3 || is_benign_structured_token(lhs))
+            && (rhs.bytes().all(|b| b.is_ascii_digit())
+                || (rhs.len() <= 3 && rhs.bytes().all(|b| b.is_ascii_lowercase()))
+                || is_benign_structured_token(rhs))
+        {
+            return true;
+        }
+        return false;
+    }
+    if s.len() <= 16 && s.bytes().all(|b| b.is_ascii_digit()) {
         return true;
     }
-    // Plain lowercase word (e.g. "sync", "completed", "assistant", "catalog")
+    if is_rfc4122_uuid(s) || is_crockford_ulid(s) || is_iso_date(s) || is_semver_like(s) {
+        return true;
+    }
+    if is_lower_word_with_short_digits(s) || is_standalone_upper_code_with_digits(s) {
+        return true;
+    }
+    // Plain lowercase word (e.g. "sync", "completed", "assistant", "catalog") or leading-underscore service/mDNS label (e.g. "_airplay", "_veilproxy")
     if s.len() <= 20
         && s.bytes().all(|b| b.is_ascii_lowercase())
         && looks_like_natural_alpha_word(s)
     {
         return true;
+    }
+    if let Some(rest) = s.strip_prefix('_') {
+        if (3..=20).contains(&rest.len())
+            && rest.bytes().all(|b| b.is_ascii_lowercase())
+            && looks_like_natural_alpha_word(rest)
+        {
+            return true;
+        }
     }
     // Plain uppercase status/verb enum word without digits (e.g. "POST", "COMPLETED", "APPROVED")
     if s.len() <= 20
@@ -584,12 +876,13 @@ pub fn is_benign_structured_token(s: &str) -> bool {
     // UPPER_SNAKE_CASE enum constant (contains `_`; never valid Base32/Hex)
     if s.contains('_') && !s.contains('-') && !s.contains('/') && !s.contains('.') {
         let segs: Vec<&str> = s.split('_').collect();
-        if (2..=6).contains(&segs.len())
+        if (2..=8).contains(&segs.len())
             && segs.iter().all(|seg| {
                 !seg.is_empty()
                     && seg.len() <= 20
                     && ((seg.bytes().all(|c| c.is_ascii_uppercase())
                         && looks_like_natural_alpha_word(seg))
+                        || is_upper_code_with_opt_digits(seg)
                         || (seg.len() <= 6 && seg.bytes().all(|c| c.is_ascii_digit())))
             })
         {
@@ -600,17 +893,24 @@ pub fn is_benign_structured_token(s: &str) -> bool {
     // (e.g. "public_synthetic_catalog", "gpt-4o-mini", "text/event-stream",
     //  "/v1/benign/op/C2-S0-ep01-op01", "api.openai.com")
     let has_delim = s.bytes().any(|c| matches!(c, b'_' | b'-' | b'.' | b'/'));
-    if has_delim {
-        let trimmed = s.trim_start_matches('/');
-        let segs: Vec<&str> = trimmed.split(['_', '-', '.', '/']).collect();
-        if (2..=10).contains(&segs.len())
-            && segs.iter().all(|seg| !seg.is_empty() && seg.len() <= 24)
-        {
+    if has_delim && !s.contains("..") {
+        let trimmed = s.trim_matches(|c| matches!(c, '/' | '_' | '.'));
+        let segs: Vec<&str> = trimmed
+            .split(['_', '-', '.', '/'])
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        if (2..=10).contains(&segs.len()) && segs.iter().all(|seg| seg.len() <= 24) {
             let allow_upper_code = s.contains('-') || s.contains('/') || s.contains('.');
             let all_benign_segs = segs.iter().all(|seg| {
+                let lc_seg = seg.to_ascii_lowercase();
                 (seg.bytes().all(|c| c.is_ascii_lowercase()) && looks_like_natural_alpha_word(seg))
                     || (seg.len() <= 6 && seg.bytes().all(|c| c.is_ascii_digit()))
                     || is_lower_word_with_short_digits(seg)
+                    || (seg.as_bytes()[0].is_ascii_uppercase()
+                        && seg.as_bytes()[1..]
+                            .iter()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                        && is_lower_word_with_short_digits(&lc_seg))
                     || is_camel_or_pascal_identifier(seg)
                     || (seg.len() <= 20
                         && seg.as_bytes()[0].is_ascii_uppercase()
@@ -744,6 +1044,7 @@ fn dictionary_stego_entropy_bits(strings: &[String]) -> (f64, usize) {
             (4..=14).contains(&s.len())
                 && s.bytes().all(|b| b.is_ascii_lowercase())
                 && !is_common_json_key(s)
+                && !is_known_schema_or_protocol_word(s)
                 && !is_english_stopword(s)
         })
         .collect();
@@ -756,6 +1057,376 @@ fn dictionary_stego_entropy_bits(strings: &[String]) -> (f64, usize) {
     }
 
     (bits, bytes)
+}
+
+fn is_known_schema_or_protocol_word(s: &str) -> bool {
+    matches!(
+        s,
+        "action"
+            | "active"
+            | "address"
+            | "agent"
+            | "alpn"
+            | "apple"
+            | "arch"
+            | "architecture"
+            | "asset"
+            | "assets"
+            | "attempt"
+            | "attempts"
+            | "audit"
+            | "auth"
+            | "author"
+            | "authors"
+            | "backoff"
+            | "backup"
+            | "base"
+            | "binary"
+            | "blob"
+            | "body"
+            | "bonjour"
+            | "branch"
+            | "build"
+            | "bytes"
+            | "cache"
+            | "cargo"
+            | "categories"
+            | "category"
+            | "cert"
+            | "channel"
+            | "check"
+            | "checks"
+            | "checksum"
+            | "claims"
+            | "client"
+            | "cloud"
+            | "cluster"
+            | "code"
+            | "command"
+            | "commands"
+            | "comment"
+            | "commit"
+            | "committer"
+            | "compiler"
+            | "component"
+            | "config"
+            | "connected"
+            | "connection"
+            | "container"
+            | "context"
+            | "correlation"
+            | "count"
+            | "crate"
+            | "crates"
+            | "created"
+            | "custom"
+            | "daemon"
+            | "darwin"
+            | "database"
+            | "date"
+            | "debug"
+            | "default"
+            | "dependencies"
+            | "dependency"
+            | "deploy"
+            | "description"
+            | "destination"
+            | "detail"
+            | "details"
+            | "device"
+            | "dhcp"
+            | "diagnostic"
+            | "diagnostics"
+            | "diff"
+            | "digest"
+            | "disabled"
+            | "dns"
+            | "docker"
+            | "docs"
+            | "document"
+            | "documentation"
+            | "domain"
+            | "download"
+            | "duration"
+            | "edition"
+            | "email"
+            | "enabled"
+            | "encoding"
+            | "endpoint"
+            | "endpoints"
+            | "engine"
+            | "engines"
+            | "entries"
+            | "entry"
+            | "environment"
+            | "error"
+            | "errors"
+            | "ethernet"
+            | "event"
+            | "events"
+            | "expires"
+            | "fallback"
+            | "family"
+            | "favicon"
+            | "feature"
+            | "features"
+            | "field"
+            | "file"
+            | "files"
+            | "filter"
+            | "fingerprint"
+            | "flags"
+            | "format"
+            | "frame"
+            | "frames"
+            | "gateway"
+            | "grant"
+            | "grants"
+            | "group"
+            | "handover"
+            | "hash"
+            | "head"
+            | "header"
+            | "headers"
+            | "health"
+            | "healthy"
+            | "height"
+            | "home"
+            | "homepage"
+            | "host"
+            | "hostname"
+            | "http"
+            | "https"
+            | "icloud"
+            | "icon"
+            | "image"
+            | "index"
+            | "info"
+            | "install"
+            | "integrity"
+            | "interface"
+            | "interfaces"
+            | "inventory"
+            | "issuer"
+            | "item"
+            | "items"
+            | "jitter"
+            | "json"
+            | "jwks"
+            | "keepalive"
+            | "kernel"
+            | "keys"
+            | "keywords"
+            | "kind"
+            | "known"
+            | "label"
+            | "labels"
+            | "lang"
+            | "language"
+            | "latency"
+            | "launchd"
+            | "layer"
+            | "layers"
+            | "lease"
+            | "level"
+            | "license"
+            | "limit"
+            | "line"
+            | "link"
+            | "Linux"
+            | "linux"
+            | "listen"
+            | "local"
+            | "locale"
+            | "location"
+            | "lock"
+            | "logs"
+            | "loopback"
+            | "loss"
+            | "macos"
+            | "main"
+            | "manifest"
+            | "mdns"
+            | "media"
+            | "memory"
+            | "message"
+            | "method"
+            | "methods"
+            | "metric"
+            | "metrics"
+            | "mime"
+            | "mode"
+            | "module"
+            | "mount"
+            | "namespace"
+            | "network"
+            | "node"
+            | "none"
+            | "normal"
+            | "note"
+            | "notes"
+            | "notice"
+            | "oauth"
+            | "object"
+            | "offline"
+            | "openid"
+            | "operation"
+            | "optional"
+            | "options"
+            | "origin"
+            | "output"
+            | "owner"
+            | "package"
+            | "packages"
+            | "packet"
+            | "packets"
+            | "page"
+            | "params"
+            | "parent"
+            | "patch"
+            | "path"
+            | "paths"
+            | "peer"
+            | "pending"
+            | "phone"
+            | "platform"
+            | "plist"
+            | "policy"
+            | "port"
+            | "post"
+            | "prefix"
+            | "principal"
+            | "private"
+            | "probe"
+            | "process"
+            | "profile"
+            | "project"
+            | "protocol"
+            | "provider"
+            | "proxy"
+            | "public"
+            | "pull"
+            | "push"
+            | "quic"
+            | "range"
+            | "rate"
+            | "ready"
+            | "reason"
+            | "reconnect"
+            | "record"
+            | "records"
+            | "recovery"
+            | "refs"
+            | "region"
+            | "registry"
+            | "release"
+            | "remote"
+            | "repo"
+            | "report"
+            | "repository"
+            | "request"
+            | "requests"
+            | "resolved"
+            | "resource"
+            | "response"
+            | "result"
+            | "results"
+            | "retries"
+            | "retry"
+            | "revocation"
+            | "rollback"
+            | "route"
+            | "router"
+            | "rule"
+            | "rules"
+            | "runtime"
+            | "rust"
+            | "rustc"
+            | "sample"
+            | "schema"
+            | "scope"
+            | "scopes"
+            | "script"
+            | "search"
+            | "section"
+            | "security"
+            | "server"
+            | "service"
+            | "services"
+            | "size"
+            | "sleep"
+            | "snapshot"
+            | "socket"
+            | "source"
+            | "span"
+            | "spec"
+            | "staging"
+            | "start"
+            | "state"
+            | "stats"
+            | "stdout"
+            | "stderr"
+            | "stream"
+            | "streams"
+            | "string"
+            | "subject"
+            | "subnet"
+            | "success"
+            | "summary"
+            | "supported"
+            | "switch"
+            | "sync"
+            | "table"
+            | "tags"
+            | "tarball"
+            | "target"
+            | "targets"
+            | "task"
+            | "team"
+            | "telemetry"
+            | "test"
+            | "thread"
+            | "throttle"
+            | "ticket"
+            | "time"
+            | "timeout"
+            | "title"
+            | "tls"
+            | "token"
+            | "tokens"
+            | "tools"
+            | "total"
+            | "trace"
+            | "transport"
+            | "tree"
+            | "types"
+            | "unit"
+            | "update"
+            | "updated"
+            | "upload"
+            | "upstream"
+            | "userinfo"
+            | "valid"
+            | "value"
+            | "values"
+            | "variant"
+            | "vendor"
+            | "verify"
+            | "version"
+            | "volume"
+            | "wake"
+            | "warn"
+            | "warning"
+            | "warnings"
+            | "webhook"
+            | "width"
+            | "wifi"
+            | "window"
+            | "worker"
+            | "workload"
+            | "workspace"
+            | "zone"
+    )
 }
 
 fn is_common_json_key(s: &str) -> bool {
@@ -809,13 +1480,21 @@ pub fn analyze_stealth(
     let mut total_bits = 0.0;
     let mut high_entropy_bytes = 0usize;
     let mut seen_exempt_uuids: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_exempt_artifacts: BTreeSet<&str> = BTreeSet::new();
     let mut seen_exempt_tokens: BTreeSet<&str> = BTreeSet::new();
     for f in &fragments {
         if !is_covert_chunk_shape(f) {
             continue;
         }
+        if is_benign_non_secret_artifact(f)
+            && (seen_exempt_artifacts.contains(f.as_str())
+                || seen_exempt_artifacts.len() < MAX_EXEMPT_ARTIFACTS_PER_REQUEST)
+        {
+            seen_exempt_artifacts.insert(f.as_str());
+            continue;
+        }
         if is_benign_structured_token(f) {
-            if is_rfc4122_uuid(f) {
+            if is_rfc4122_uuid(f) || is_crockford_ulid(f) {
                 if seen_exempt_uuids.contains(f.as_str())
                     || (seen_exempt_uuids.len() < MAX_EXEMPT_UUIDS_PER_REQUEST
                         && seen_exempt_tokens.len() < MAX_EXEMPT_TOKENS_PER_REQUEST)
