@@ -165,7 +165,8 @@ pub fn validate_spec(spec: &LaunchdProfileSpec) -> Result<()> {
 /// - `KeepAlive -> SuccessfulExit = false` (auto-recovers on crash / `SIGKILL`, respects clean stop)
 /// - `Umask = 63` (`0o077`, owner-only files by default)
 /// - `Sockets.veil_proxy_http` bound strictly to loopback (`127.0.0.1` / `::1`)
-/// - `LimitLoadToSessionType = Background` (runs as non-root user agent without requiring GUI)
+/// - `LimitLoadToSessionType`: `["Aqua", "Background"]` for hub (supports `launchctl bootstrap gui/<uid>`
+///   on logged-in macOS hosts as well as headless `user/<uid>` background sessions) and `"Aqua"` for agent.
 pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
     validate_spec(spec)?;
     let sock_family = if spec.listen_addr.is_ipv6() {
@@ -194,9 +195,15 @@ pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
         .map(|a| format!("    <string>{}</string>\n", xml_escape(a)))
         .collect();
 
-    let session_type = match spec.role {
-        LaunchdRole::Hub => "Background",
-        LaunchdRole::Agent => "Aqua",
+    let session_type_xml = match spec.role {
+        LaunchdRole::Hub => concat!(
+            "  <key>LimitLoadToSessionType</key>\n",
+            "  <array>\n",
+            "    <string>Aqua</string>\n",
+            "    <string>Background</string>\n",
+            "  </array>\n"
+        ),
+        LaunchdRole::Agent => "  <key>LimitLoadToSessionType</key><string>Aqua</string>\n",
     };
 
     Ok(format!(
@@ -206,7 +213,7 @@ pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
             "<plist version=\"1.0\">\n",
             "<dict>\n",
             "  <key>Label</key><string>{label}</string>\n",
-            "  <key>LimitLoadToSessionType</key><string>{session_type}</string>\n",
+            "{session_type_xml}",
             "  <key>ProgramArguments</key>\n",
             "  <array>\n",
             "{args_xml}",
@@ -236,7 +243,7 @@ pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
             "</plist>\n"
         ),
         label = xml_escape(&spec.label),
-        session_type = session_type,
+        session_type_xml = session_type_xml,
         args_xml = args_xml,
         state_dir = xml_escape(&spec.state_dir.to_string_lossy()),
         stdout_log = xml_escape(&stdout_log.to_string_lossy()),
