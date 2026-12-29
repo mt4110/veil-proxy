@@ -8,14 +8,29 @@
 use crate::stealth::{MAX_WINDOW_BYTES, MAX_WINDOW_FRAGMENTS};
 use anyhow::{anyhow, Context, Result};
 use ring::digest::{Context as ShaContext, SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WAL_CHAIN_DOMAIN: &[u8] = b"veil-proxy-wal-v1\0";
+pub const MAX_WAL_BYTES: u64 = 64 * 1024 * 1024;
+static WAL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalRecoveryReport {
+    pub tail_corrupted: bool,
+    pub truncated_tail_bytes: usize,
+    pub recovered_seq: u64,
+    pub intact_head_hash: String,
+    pub quarantine_sha256: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -214,12 +229,263 @@ pub struct PersistentStateStore {
     tainted_hashes: BTreeMap<String, TaintRecord>,
     destinations: BTreeMap<String, DestinationState>,
     wal_file: File,
+    needs_leading_newline: bool,
+}
+
+struct RawWalLine<'a> {
+    line_no: usize,
+    start_offset: usize,
+    content: &'a [u8],
+    has_newline: bool,
+}
+
+fn split_raw_wal_lines(raw: &[u8]) -> Vec<RawWalLine<'_>> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut line_no = 1usize;
+    while start < raw.len() {
+        let end = raw[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| start + rel)
+            .unwrap_or(raw.len());
+        let has_newline = end < raw.len();
+        let mut content = &raw[start..end];
+        if content.ends_with(b"\r") {
+            content = &content[..content.len() - 1];
+        }
+        lines.push(RawWalLine {
+            line_no,
+            start_offset: start,
+            content,
+            has_newline,
+        });
+        start = if has_newline { end + 1 } else { raw.len() };
+        line_no += 1;
+    }
+    lines
+}
+
+fn is_blank_wal_line(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+fn ensure_safe_state_dir(state_dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(state_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(anyhow!(
+                    "refusing symlink or non-directory state dir {}",
+                    state_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(state_dir)
+                .with_context(|| format!("create state dir {}", state_dir.display()))?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let meta = fs::symlink_metadata(state_dir)
+        .with_context(|| format!("stat state dir {}", state_dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(anyhow!(
+            "refusing symlink or non-directory state dir {}",
+            state_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn read_wal_bytes_no_follow(wal_path: &Path) -> Result<Option<Vec<u8>>> {
+    read_wal_bytes_no_follow_bounded(wal_path, MAX_WAL_BYTES)
+}
+
+fn read_wal_bytes_no_follow_bounded(wal_path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(wal_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(anyhow!(
+                    "refusing symlink or non-regular WAL file {}",
+                    wal_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(wal_path)
+        .with_context(|| format!("open WAL {}", wal_path.display()))?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(anyhow!(
+            "refusing non-regular WAL file {}",
+            wal_path.display()
+        ));
+    }
+    if fmeta.len() > max_bytes {
+        return Err(anyhow!(
+            "WAL file {} exceeds {max_bytes} byte limit",
+            wal_path.display()
+        ));
+    }
+    let mut raw = Vec::with_capacity(fmeta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .with_context(|| format!("read WAL {}", wal_path.display()))?;
+    if raw.len() as u64 > max_bytes {
+        return Err(anyhow!(
+            "WAL file {} exceeds {max_bytes} byte limit",
+            wal_path.display()
+        ));
+    }
+    Ok(Some(raw))
+}
+
+fn open_wal_append(wal_path: &Path) -> Result<File> {
+    let existed = match fs::symlink_metadata(wal_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(anyhow!(
+                    "refusing symlink or non-regular WAL file {}",
+                    wal_path.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(wal_path)
+        .with_context(|| format!("open WAL for append {}", wal_path.display()))?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(anyhow!(
+            "refusing non-regular WAL file {}",
+            wal_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    if !existed {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+fn unique_wal_tmp_suffix() -> String {
+    let seq = WAL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rnd = [0u8; 8];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut rnd).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        rnd = nanos.to_le_bytes();
+    }
+    format!("{}.{}.{}", std::process::id(), seq, hex::encode(rnd))
+}
+
+fn write_wal_atomic(wal_path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = wal_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_safe_state_dir(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(wal_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(anyhow!(
+                "refusing to overwrite symlink or non-regular WAL {}",
+                wal_path.display()
+            ));
+        }
+    }
+    let name = wal_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid WAL filename {}", wal_path.display()))?;
+    let tmp_path = parent.join(format!(".{name}.{}.tmp", unique_wal_tmp_suffix()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut tmp = opts
+        .open(&tmp_path)
+        .with_context(|| format!("create temporary WAL {}", tmp_path.display()))?;
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        tmp.set_permissions(fs::Permissions::from_mode(0o600))?;
+        tmp.write_all(bytes)?;
+        tmp.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, wal_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("atomic swap WAL {}", wal_path.display()));
+    }
+    #[cfg(unix)]
+    if let Ok(dir_fd) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(parent)
+    {
+        let _ = dir_fd.sync_all();
+    }
+    Ok(())
 }
 
 impl PersistentStateStore {
     pub fn open(state_dir: &Path, policy: BudgetPolicy) -> Result<Self> {
-        fs::create_dir_all(state_dir)
-            .with_context(|| format!("create state dir {}", state_dir.display()))?;
+        let (store, _) = Self::open_internal(state_dir, policy, false)?;
+        Ok(store)
+    }
+
+    /// Open the WAL with explicit, auditable torn-tail recovery for simulated power-loss or
+    /// `SIGKILL` partial writes at EOF.
+    ///
+    /// - Mid-file corruption (any non-final non-empty line with invalid UTF-8/JSON, bad
+    ///   `prev_hash`, bad `entry_hash`, or `seq` gap) ALWAYS fails closed with an error.
+    /// - Any `\n`-terminated corrupted/tampered final line ALWAYS fails closed (never mistaken
+    ///   for an incomplete write).
+    /// - A corrupted sole-entry WAL (e.g. a torn single `CompactionSnapshot` with `seq == 0`)
+    ///   ALWAYS fails closed without truncating the WAL to 0 bytes.
+    /// - Tail recovery triggers ONLY when BOTH (a) the corrupted final non-empty slice has NO
+    ///   terminating `\n`, AND (b) at least one intact prior hash-chained record exists (`seq > 0`).
+    ///   The torn suffix is quarantined (SHA-256 and exact byte length recorded in
+    ///   `WalRecoveryReport`), and the WAL is atomically rewritten (`O_NOFOLLOW` + `0600` +
+    ///   `sync_all()` + `rename`) leaving zero `.tmp` remnants.
+    pub fn open_with_recovery(
+        state_dir: &Path,
+        policy: BudgetPolicy,
+    ) -> Result<(Self, WalRecoveryReport)> {
+        Self::open_internal(state_dir, policy, true)
+    }
+
+    fn open_internal(
+        state_dir: &Path,
+        policy: BudgetPolicy,
+        allow_tail_recovery: bool,
+    ) -> Result<(Self, WalRecoveryReport)> {
+        ensure_safe_state_dir(state_dir)?;
         let wal_path = state_dir.join("veil-proxy-state.wal.jsonl");
 
         let mut seq = 0u64;
@@ -227,26 +493,64 @@ impl PersistentStateStore {
         let mut entries_since_compact = 0usize;
         let mut tainted_hashes = BTreeMap::new();
         let mut destinations: BTreeMap<String, DestinationState> = BTreeMap::new();
+        let mut tail_corrupted = false;
+        let mut truncated_tail_bytes = 0usize;
+        let mut quarantine_sha256: Option<String> = None;
+        let mut needs_leading_newline = false;
 
-        if wal_path.exists() {
-            let file = File::open(&wal_path)
-                .with_context(|| format!("open WAL {}", wal_path.display()))?;
-            let reader = BufReader::new(file);
-            for (idx, line_res) in reader.lines().enumerate() {
-                let line = line_res.with_context(|| format!("read WAL line {}", idx + 1))?;
-                if line.trim().is_empty() {
+        if let Some(raw) = read_wal_bytes_no_follow(&wal_path)? {
+            let lines = split_raw_wal_lines(&raw);
+            let last_non_empty_idx = lines
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, l)| !is_blank_wal_line(l.content))
+                .map(|(idx, _)| idx);
+
+            let mut truncate_offset: Option<usize> = None;
+
+            for (idx, raw_line) in lines.iter().enumerate() {
+                if is_blank_wal_line(raw_line.content) {
                     continue;
                 }
-                let entry: WalEntry = serde_json::from_str(&line)
-                    .with_context(|| format!("parse WAL entry line {}", idx + 1))?;
+                let is_last_non_empty = Some(idx) == last_non_empty_idx;
+                let parsed: Result<WalEntry> = std::str::from_utf8(raw_line.content)
+                    .map_err(|e| anyhow!("invalid UTF-8 at WAL line {}: {e}", raw_line.line_no))
+                    .and_then(|s| {
+                        serde_json::from_str::<WalEntry>(s)
+                            .with_context(|| format!("parse WAL entry line {}", raw_line.line_no))
+                    });
+
+                let entry = match parsed {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if allow_tail_recovery
+                            && is_last_non_empty
+                            && !raw_line.has_newline
+                            && seq > 0
+                        {
+                            let dropped = &raw[raw_line.start_offset..];
+                            tail_corrupted = true;
+                            truncated_tail_bytes = dropped.len();
+                            quarantine_sha256 = Some(sha256_hex(dropped));
+                            truncate_offset = Some(raw_line.start_offset);
+                            break;
+                        }
+                        return Err(err);
+                    }
+                };
+
                 let is_initial_snapshot = entries_since_compact == 0
                     && matches!(entry.op, WalOp::CompactionSnapshot { .. });
                 if !is_initial_snapshot {
-                    if entry.seq != seq + 1 {
+                    let expected_seq = seq
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow!("WAL sequence overflow"))?;
+                    if entry.seq != expected_seq {
                         return Err(anyhow!(
                             "WAL sequence gap at line {}: expected {}, got {}",
-                            idx + 1,
-                            seq + 1,
+                            raw_line.line_no,
+                            expected_seq,
                             entry.seq
                         ));
                     }
@@ -271,25 +575,68 @@ impl PersistentStateStore {
                 head_hash = entry.entry_hash;
                 entries_since_compact += 1;
             }
+
+            if let Some(offset) = truncate_offset {
+                let intact_prefix = &raw[..offset];
+                write_wal_atomic(&wal_path, intact_prefix)?;
+                needs_leading_newline =
+                    !intact_prefix.is_empty() && !intact_prefix.ends_with(b"\n");
+            } else {
+                needs_leading_newline = !raw.is_empty() && !raw.ends_with(b"\n");
+            }
         }
 
-        let wal_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&wal_path)
-            .with_context(|| format!("open WAL for append {}", wal_path.display()))?;
+        let wal_file = open_wal_append(&wal_path)?;
+        let report = WalRecoveryReport {
+            tail_corrupted,
+            truncated_tail_bytes,
+            recovered_seq: seq,
+            intact_head_hash: head_hash.clone(),
+            quarantine_sha256,
+        };
 
-        Ok(Self {
-            wal_path,
-            policy,
-            seq,
-            head_hash,
-            entries_since_compact,
-            compaction_count: 0,
-            tainted_hashes,
-            destinations,
-            wal_file,
-        })
+        Ok((
+            Self {
+                wal_path,
+                policy,
+                seq,
+                head_hash,
+                entries_since_compact,
+                compaction_count: 0,
+                tainted_hashes,
+                destinations,
+                wal_file,
+                needs_leading_newline,
+            },
+            report,
+        ))
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn taint_count(&self) -> usize {
+        self.tainted_hashes.len()
+    }
+
+    pub fn destination_count(&self) -> usize {
+        self.destinations.len()
+    }
+
+    pub fn is_persistent_locked(&self, workload_id: &str, destination: &str) -> bool {
+        let key = dest_key(workload_id, destination);
+        self.destinations
+            .get(&key)
+            .map(|d| d.persistent_locked)
+            .unwrap_or(false)
+    }
+
+    pub fn locked_destination_count(&self) -> usize {
+        self.destinations
+            .values()
+            .filter(|d| d.persistent_locked)
+            .count()
     }
 
     pub fn wal_path(&self) -> &Path {
@@ -324,7 +671,10 @@ impl PersistentStateStore {
     /// preserving `seq`, `head_hash` chain continuity, all taint digests, and all destination
     /// budgets/locks/sliding windows.
     pub fn compact(&mut self) -> Result<()> {
-        let next_seq = self.seq + 1;
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("WAL sequence overflow"))?;
         let destinations: BTreeMap<String, CompactedDestinationState> = self
             .destinations
             .iter()
@@ -355,25 +705,11 @@ impl PersistentStateStore {
             entry_hash: entry_hash.clone(),
             op,
         };
-        let line = serde_json::to_string(&entry)?;
-        let tmp_path = self.wal_path.with_extension("jsonl.compact");
-        {
-            let mut tmp = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .with_context(|| format!("create compact WAL {}", tmp_path.display()))?;
-            writeln!(tmp, "{line}")?;
-            tmp.sync_all()?;
-        }
-        fs::rename(&tmp_path, &self.wal_path)
-            .with_context(|| format!("atomic swap compacted WAL {}", self.wal_path.display()))?;
-        self.wal_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.wal_path)
-            .with_context(|| format!("reopen compacted WAL {}", self.wal_path.display()))?;
+        let mut payload = serde_json::to_vec(&entry)?;
+        payload.push(b'\n');
+        write_wal_atomic(&self.wal_path, &payload)?;
+        self.wal_file = open_wal_append(&self.wal_path)?;
+        self.needs_leading_newline = false;
         self.seq = next_seq;
         self.head_hash = entry_hash;
         self.entries_since_compact = 1;
@@ -551,7 +887,10 @@ impl PersistentStateStore {
     }
 
     fn append_op(&mut self, op: WalOp) -> Result<()> {
-        let next_seq = self.seq + 1;
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("WAL sequence overflow"))?;
         let entry_hash = compute_wal_hash(next_seq, &self.head_hash, &op)?;
         let entry = WalEntry {
             seq: next_seq,
@@ -559,10 +898,15 @@ impl PersistentStateStore {
             entry_hash: entry_hash.clone(),
             op: op.clone(),
         };
-        let mut buf = serde_json::to_vec(&entry)?;
+        let mut buf = Vec::new();
+        if self.needs_leading_newline {
+            buf.push(b'\n');
+        }
+        serde_json::to_writer(&mut buf, &entry)?;
         buf.push(b'\n');
         // Single `write_all` with O_APPEND keeps each WAL record atomic against SIGKILL tearing.
         self.wal_file.write_all(&buf)?;
+        self.needs_leading_newline = false;
         self.wal_file.flush()?;
         let must_sync_disk = match self.policy.wal_sync_mode {
             WalSyncMode::Strict => true,
@@ -784,5 +1128,579 @@ mod tests {
             );
             assert_eq!(snap.persistent_entropy_bytes, 36);
         }
+    }
+
+    #[test]
+    fn wal_torn_tail_recovery_preserves_taint_budgets_persistent_locked_and_windows() {
+        let dir = tempdir().unwrap();
+        let taint_payload = b"top_secret_staging_artifact_v55";
+        let (expected_seq, expected_head_hash);
+
+        {
+            let mut store =
+                PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap();
+            #[cfg(unix)]
+            {
+                let mode = fs::symlink_metadata(store.wal_path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "newly created WAL must have 0600 permissions");
+            }
+            store
+                .record_taint(
+                    taint_payload,
+                    "sess-pre-crash",
+                    TrustLevel::Untrusted,
+                    SensitivityLevel::HighlySensitive,
+                    "pre_crash_secret",
+                )
+                .unwrap();
+            let (r1, _) = store
+                .evaluate_and_charge_budget(
+                    "agent-mini",
+                    "api.upstream.invalid",
+                    1_000,
+                    64,
+                    20,
+                    60,
+                    &["frag_alpha".to_string()],
+                )
+                .unwrap();
+            assert!(r1.is_ok());
+            // Second request exceeds persistent_max_entropy_bytes (28) and trips persistent_locked.
+            let (r2, _) = store
+                .evaluate_and_charge_budget(
+                    "agent-mini",
+                    "api.upstream.invalid",
+                    90_000,
+                    64,
+                    16,
+                    50,
+                    &["frag_beta".to_string()],
+                )
+                .unwrap();
+            assert!(r2.is_err());
+            assert!(store.is_persistent_locked("agent-mini", "api.upstream.invalid"));
+            expected_seq = store.seq();
+            expected_head_hash = store.head_hash().to_owned();
+        }
+
+        // Inject simulated power-loss / SIGKILL torn tail (partial JSON line without trailing newline).
+        let wal_path = dir.path().join("veil-proxy-state.wal.jsonl");
+        let torn_tail =
+            br#"{"seq":4,"prev_hash":"deadbeef","op":{"op":"record_egress","key":"torn"#;
+        {
+            let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+            f.write_all(torn_tail).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Strict `open()` MUST remain fail-closed on corrupted tail.
+        assert!(
+            PersistentStateStore::open(dir.path(), BudgetPolicy::default()).is_err(),
+            "strict open() must fail closed on torn tail"
+        );
+
+        // Explicit `open_with_recovery()` truncates only the torn tail and preserves all state.
+        let (mut recovered, report) =
+            PersistentStateStore::open_with_recovery(dir.path(), BudgetPolicy::default()).unwrap();
+        assert!(report.tail_corrupted);
+        assert_eq!(report.truncated_tail_bytes, torn_tail.len());
+        assert_eq!(report.recovered_seq, expected_seq);
+        assert_eq!(report.intact_head_hash, expected_head_hash);
+        assert_eq!(
+            report.quarantine_sha256.as_deref(),
+            Some(sha256_hex(torn_tail).as_str())
+        );
+
+        // Zero `.tmp` remnants left behind in state_dir.
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "recovery must leave zero .tmp remnants: {:?}",
+            leftover_tmps
+        );
+        #[cfg(unix)]
+        {
+            let mode = fs::symlink_metadata(&wal_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "recovered WAL must retain 0600 permissions");
+        }
+
+        // 100% of taint records, persistent_locked, entropy budgets, and sliding window intact.
+        assert!(recovered.check_taint(taint_payload, &[]).is_some());
+        assert!(recovered.is_persistent_locked("agent-mini", "api.upstream.invalid"));
+        let win = recovered.window_for("agent-mini", "api.upstream.invalid");
+        assert_eq!(
+            win.iter().cloned().collect::<Vec<_>>(),
+            vec!["frag_alpha".to_string(), "frag_beta".to_string()]
+        );
+        let snap = recovered.snapshot("agent-mini", "api.upstream.invalid", 90_000);
+        assert_eq!(snap.persistent_entropy_bytes, 36);
+        assert_eq!(snap.persistent_entropy_bits, 110);
+
+        // Subsequent request stays permanently locked and appends cleanly to the recovered WAL.
+        let (r3, _) = recovered
+            .evaluate_and_charge_budget(
+                "agent-mini",
+                "api.upstream.invalid",
+                120_000,
+                32,
+                0,
+                0,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(r3.unwrap_err(), "persistent_budget_locked_after_exhaustion");
+        assert_eq!(recovered.seq(), expected_seq + 1);
+        drop(recovered);
+
+        // Re-opening cleanly with strict `open()` succeeds and reports clean recovery on `open_with_recovery()`.
+        let (reopened, clean_rep) =
+            PersistentStateStore::open_with_recovery(dir.path(), BudgetPolicy::default()).unwrap();
+        assert!(!clean_rep.tail_corrupted);
+        assert_eq!(clean_rep.truncated_tail_bytes, 0);
+        assert_eq!(clean_rep.quarantine_sha256, None);
+        assert_eq!(clean_rep.recovered_seq, expected_seq + 1);
+        assert!(reopened.is_persistent_locked("agent-mini", "api.upstream.invalid"));
+        drop(reopened);
+
+        // Also handle invalid UTF-8 torn tail bytes at EOF (e.g. cut mid-multibyte char or NULs).
+        let bad_utf8_tail: &[u8] = &[0x7b, 0x22, 0xff, 0xfe, 0x00, 0x00];
+        {
+            let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+            f.write_all(bad_utf8_tail).unwrap();
+            f.sync_all().unwrap();
+        }
+        let (_rec2, rep2) =
+            PersistentStateStore::open_with_recovery(dir.path(), BudgetPolicy::default()).unwrap();
+        assert!(rep2.tail_corrupted);
+        assert_eq!(rep2.truncated_tail_bytes, bad_utf8_tail.len());
+        assert_eq!(
+            rep2.quarantine_sha256.as_deref(),
+            Some(sha256_hex(bad_utf8_tail).as_str())
+        );
+        assert_eq!(rep2.recovered_seq, expected_seq + 1);
+    }
+
+    #[test]
+    fn wal_recovery_fails_closed_on_mid_file_corruption_and_hash_tampering() {
+        let dir = tempdir().unwrap();
+        {
+            let mut store =
+                PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap();
+            for i in 0..3 {
+                store
+                    .record_taint(
+                        format!("secret-{i}").as_bytes(),
+                        "sess-1",
+                        TrustLevel::Untrusted,
+                        SensitivityLevel::Sensitive,
+                        &format!("lbl-{i}"),
+                    )
+                    .unwrap();
+            }
+        }
+        let orig_wal = fs::read_to_string(dir.path().join("veil-proxy-state.wal.jsonl")).unwrap();
+        let orig_lines: Vec<&str> = orig_wal.lines().collect();
+        assert_eq!(orig_lines.len(), 3);
+
+        // 1. Mid-file malformed JSON (line 2 corrupted, line 3 intact) -> MUST FAIL CLOSED.
+        let mid_json_dir = tempdir().unwrap();
+        let mid_json_wal = format!("{}\n{{\"broken\":\n{}\n", orig_lines[0], orig_lines[2]);
+        fs::write(
+            mid_json_dir.path().join("veil-proxy-state.wal.jsonl"),
+            &mid_json_wal,
+        )
+        .unwrap();
+        assert!(
+            PersistentStateStore::open_with_recovery(mid_json_dir.path(), BudgetPolicy::default())
+                .is_err(),
+            "mid-file invalid JSON must fail closed"
+        );
+        assert_eq!(
+            fs::read_to_string(mid_json_dir.path().join("veil-proxy-state.wal.jsonl")).unwrap(),
+            mid_json_wal,
+            "failed recovery must never mutate corrupted WAL"
+        );
+
+        // 2. Mid-file tampered entry_hash -> MUST FAIL CLOSED.
+        let mid_hash_dir = tempdir().unwrap();
+        let mut entry2: WalEntry = serde_json::from_str(orig_lines[1]).unwrap();
+        entry2.entry_hash = "f".repeat(64);
+        let tampered_mid = format!(
+            "{}\n{}\n{}\n",
+            orig_lines[0],
+            serde_json::to_string(&entry2).unwrap(),
+            orig_lines[2]
+        );
+        fs::write(
+            mid_hash_dir.path().join("veil-proxy-state.wal.jsonl"),
+            &tampered_mid,
+        )
+        .unwrap();
+        assert!(
+            PersistentStateStore::open_with_recovery(mid_hash_dir.path(), BudgetPolicy::default())
+                .is_err(),
+            "mid-file bad entry_hash must fail closed"
+        );
+
+        // 3. Mid-file seq gap -> MUST FAIL CLOSED.
+        let mid_seq_dir = tempdir().unwrap();
+        let mut gap_entry: WalEntry = serde_json::from_str(orig_lines[1]).unwrap();
+        gap_entry.seq = 9;
+        let seq_gap = format!(
+            "{}\n{}\n{}\n",
+            orig_lines[0],
+            serde_json::to_string(&gap_entry).unwrap(),
+            orig_lines[2]
+        );
+        fs::write(
+            mid_seq_dir.path().join("veil-proxy-state.wal.jsonl"),
+            &seq_gap,
+        )
+        .unwrap();
+        assert!(
+            PersistentStateStore::open_with_recovery(mid_seq_dir.path(), BudgetPolicy::default())
+                .is_err(),
+            "mid-file seq gap must fail closed"
+        );
+
+        // 4. Final line is a syntactically complete WalEntry with a tampered digest -> MUST FAIL CLOSED.
+        let tail_tamper_dir = tempdir().unwrap();
+        let mut entry3: WalEntry = serde_json::from_str(orig_lines[2]).unwrap();
+        entry3.entry_hash = "e".repeat(64);
+        let tail_tamper = format!(
+            "{}\n{}\n{}\n",
+            orig_lines[0],
+            orig_lines[1],
+            serde_json::to_string(&entry3).unwrap()
+        );
+        fs::write(
+            tail_tamper_dir.path().join("veil-proxy-state.wal.jsonl"),
+            &tail_tamper,
+        )
+        .unwrap();
+        assert!(
+            PersistentStateStore::open_with_recovery(
+                tail_tamper_dir.path(),
+                BudgetPolicy::default()
+            )
+            .is_err(),
+            "tampered complete final WalEntry must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_rejects_symlink_wal_and_symlink_state_dir() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, b"do-not-touch").unwrap();
+
+        // Symlink WAL file must fail closed on both open and open_with_recovery.
+        let state_dir = dir.path().join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let wal_link = state_dir.join("veil-proxy-state.wal.jsonl");
+        std::os::unix::fs::symlink(&outside, &wal_link).unwrap();
+        assert!(PersistentStateStore::open(&state_dir, BudgetPolicy::default()).is_err());
+        assert!(
+            PersistentStateStore::open_with_recovery(&state_dir, BudgetPolicy::default()).is_err()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"do-not-touch");
+
+        // Symlink state_dir must fail closed on both open and open_with_recovery.
+        let real_dir = dir.path().join("real_state");
+        fs::create_dir(&real_dir).unwrap();
+        let dir_link = dir.path().join("link_state");
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+        assert!(PersistentStateStore::open(&dir_link, BudgetPolicy::default()).is_err());
+        assert!(
+            PersistentStateStore::open_with_recovery(&dir_link, BudgetPolicy::default()).is_err()
+        );
+    }
+
+    #[test]
+    fn wal_recovery_fails_closed_on_newline_terminated_corrupt_tail_and_sole_compaction_snapshot() {
+        // 1. `\n`-terminated corrupted final line (invalid JSON and invalid UTF-8) MUST fail closed.
+        let base_dir = tempdir().unwrap();
+        {
+            let mut store =
+                PersistentStateStore::open(base_dir.path(), BudgetPolicy::default()).unwrap();
+            store
+                .record_taint(
+                    b"secret-alpha",
+                    "sess-1",
+                    TrustLevel::Untrusted,
+                    SensitivityLevel::HighlySensitive,
+                    "alpha",
+                )
+                .unwrap();
+            let (r1, _) = store
+                .evaluate_and_charge_budget(
+                    "agent-1",
+                    "api.example.invalid",
+                    1_000,
+                    64,
+                    30,
+                    110,
+                    &["chunk1".to_string()],
+                )
+                .unwrap();
+            assert!(r1.is_err());
+            assert!(store.is_persistent_locked("agent-1", "api.example.invalid"));
+        }
+        let intact_wal = fs::read(base_dir.path().join("veil-proxy-state.wal.jsonl")).unwrap();
+
+        // 1a. Corrupted JSON final line WITH terminating `\n` -> fail closed without mutating WAL.
+        let nl_json_dir = tempdir().unwrap();
+        let mut nl_json_bytes = intact_wal.clone();
+        nl_json_bytes.extend_from_slice(br#"{"seq":3,"tampered":true"#);
+        nl_json_bytes.push(b'\n');
+        let nl_json_path = nl_json_dir.path().join("veil-proxy-state.wal.jsonl");
+        fs::write(&nl_json_path, &nl_json_bytes).unwrap();
+        assert!(
+            PersistentStateStore::open_with_recovery(nl_json_dir.path(), BudgetPolicy::default())
+                .is_err(),
+            "newline-terminated corrupted final line must fail closed in open_with_recovery"
+        );
+        assert_eq!(
+            fs::read(&nl_json_path).unwrap(),
+            nl_json_bytes,
+            "failed recovery on newline-terminated corrupt tail must not mutate WAL"
+        );
+
+        // 1b. Corrupted UTF-8 final line WITH terminating `\n` -> fail closed.
+        let nl_utf8_dir = tempdir().unwrap();
+        let mut nl_utf8_bytes = intact_wal.clone();
+        nl_utf8_bytes.extend_from_slice(&[0x7b, 0xff, 0xfe, b'\n']);
+        let nl_utf8_path = nl_utf8_dir.path().join("veil-proxy-state.wal.jsonl");
+        fs::write(&nl_utf8_path, &nl_utf8_bytes).unwrap();
+        assert!(
+            PersistentStateStore::open_with_recovery(nl_utf8_dir.path(), BudgetPolicy::default())
+                .is_err(),
+            "newline-terminated invalid UTF-8 final line must fail closed"
+        );
+        assert_eq!(fs::read(&nl_utf8_path).unwrap(), nl_utf8_bytes);
+
+        // 2. Sole `CompactionSnapshot` WAL whose single line is torn (no `\n`) -> MUST fail closed
+        //    and NEVER wipe WAL down to 0 bytes (seq == 0 guard).
+        let snap_dir = tempdir().unwrap();
+        {
+            let mut store =
+                PersistentStateStore::open(snap_dir.path(), BudgetPolicy::default()).unwrap();
+            store
+                .record_taint(
+                    b"sole-snapshot-secret",
+                    "sess-snap",
+                    TrustLevel::Untrusted,
+                    SensitivityLevel::HighlySensitive,
+                    "snap-lbl",
+                )
+                .unwrap();
+            let (r, _) = store
+                .evaluate_and_charge_budget(
+                    "agent-snap",
+                    "api.snap.invalid",
+                    1_000,
+                    64,
+                    32,
+                    120,
+                    &["snap_frag".to_string()],
+                )
+                .unwrap();
+            assert!(r.is_err());
+            assert!(store.is_persistent_locked("agent-snap", "api.snap.invalid"));
+            store.compact().unwrap();
+        }
+        let snap_wal_path = snap_dir.path().join("veil-proxy-state.wal.jsonl");
+        let full_snap_wal = fs::read(&snap_wal_path).unwrap();
+        assert_eq!(
+            split_raw_wal_lines(&full_snap_wal).len(),
+            1,
+            "compacted WAL must contain a single CompactionSnapshot line"
+        );
+        let torn_sole_snapshot = full_snap_wal[..full_snap_wal.len() / 2].to_vec();
+        assert!(!torn_sole_snapshot.contains(&b'\n'));
+        fs::write(&snap_wal_path, &torn_sole_snapshot).unwrap();
+        assert!(
+            PersistentStateStore::open_with_recovery(snap_dir.path(), BudgetPolicy::default())
+                .is_err(),
+            "corrupted sole CompactionSnapshot WAL must fail closed"
+        );
+        let post_bytes = fs::read(&snap_wal_path).unwrap();
+        assert!(
+            !post_bytes.is_empty(),
+            "sole snapshot WAL must never be wiped to 0 bytes"
+        );
+        assert_eq!(
+            post_bytes, torn_sole_snapshot,
+            "sole snapshot WAL must remain untouched after fail-closed refusal"
+        );
+
+        // 3. Multi-entry WAL with non-`\n`-terminated torn EOF partial JSON still recovers cleanly
+        //    while preserving `persistent_locked`.
+        let recover_dir = tempdir().unwrap();
+        let mut torn_multi_bytes = intact_wal;
+        let partial_eof = br#"{"seq":3,"prev_hash":"abc","op":{"op":"record_egress"#;
+        torn_multi_bytes.extend_from_slice(partial_eof);
+        let recover_wal_path = recover_dir.path().join("veil-proxy-state.wal.jsonl");
+        fs::write(&recover_wal_path, &torn_multi_bytes).unwrap();
+        let (recovered, report) =
+            PersistentStateStore::open_with_recovery(recover_dir.path(), BudgetPolicy::default())
+                .unwrap();
+        assert!(report.tail_corrupted);
+        assert_eq!(report.truncated_tail_bytes, partial_eof.len());
+        assert_eq!(report.recovered_seq, 2);
+        assert!(
+            recovered.is_persistent_locked("agent-1", "api.example.invalid"),
+            "persistent_locked must be preserved across torn-tail recovery"
+        );
+        assert!(recovered.check_taint(b"secret-alpha", &[]).is_some());
+    }
+
+    #[test]
+    fn wal_enforces_max_size_cap_and_rejects_fifo_without_blocking() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("veil-proxy-state.wal.jsonl");
+
+        // 1. Bounded reader enforces cap on file larger than limit.
+        fs::write(&wal_path, vec![b'a'; 128]).unwrap();
+        assert!(read_wal_bytes_no_follow_bounded(&wal_path, 64).is_err());
+
+        // 2. Sparse WAL exceeding MAX_WAL_BYTES fails closed in both open() and open_with_recovery().
+        let sparse_dir = tempdir().unwrap();
+        let sparse_wal = sparse_dir.path().join("veil-proxy-state.wal.jsonl");
+        {
+            let f = File::create(&sparse_wal).unwrap();
+            f.set_len(MAX_WAL_BYTES + 1).unwrap();
+        }
+        assert!(PersistentStateStore::open(sparse_dir.path(), BudgetPolicy::default()).is_err());
+        assert!(PersistentStateStore::open_with_recovery(
+            sparse_dir.path(),
+            BudgetPolicy::default()
+        )
+        .is_err());
+
+        // 3. FIFO at WAL path fails closed immediately via O_NOFOLLOW | O_NONBLOCK without hanging.
+        #[cfg(unix)]
+        {
+            let fifo_dir = tempdir().unwrap();
+            let fifo_path = fifo_dir.path().join("veil-proxy-state.wal.jsonl");
+            let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed in tempdir");
+            assert!(PersistentStateStore::open(fifo_dir.path(), BudgetPolicy::default()).is_err());
+            assert!(PersistentStateStore::open_with_recovery(
+                fifo_dir.path(),
+                BudgetPolicy::default()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn wal_seq_u64_max_snapshot_fails_closed_on_append_compact_and_replay() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("veil-proxy-state.wal.jsonl");
+
+        let snap_op = WalOp::CompactionSnapshot {
+            tainted: Vec::new(),
+            destinations: BTreeMap::new(),
+        };
+        let prev_hash = "0".repeat(64);
+        let snap_hash = compute_wal_hash(u64::MAX, &prev_hash, &snap_op).unwrap();
+        let snap_entry = WalEntry {
+            seq: u64::MAX,
+            prev_hash,
+            entry_hash: snap_hash.clone(),
+            op: snap_op,
+        };
+        let mut snap_line = serde_json::to_vec(&snap_entry).unwrap();
+        snap_line.push(b'\n');
+        fs::write(&wal_path, &snap_line).unwrap();
+
+        // Opening the single u64::MAX snapshot succeeds cleanly.
+        let mut store = PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap();
+        assert_eq!(store.seq(), u64::MAX);
+
+        // Subsequent append_op must fail closed with WAL sequence overflow (no panic/wraparound).
+        let append_err = store
+            .record_taint(
+                b"overflow-secret",
+                "sess-overflow",
+                TrustLevel::Untrusted,
+                SensitivityLevel::HighlySensitive,
+                "overflow-lbl",
+            )
+            .expect_err("append after seq == u64::MAX must fail closed")
+            .to_string();
+        assert!(
+            append_err.contains("WAL sequence overflow"),
+            "unexpected append error: {append_err}"
+        );
+        assert_eq!(store.seq(), u64::MAX);
+
+        // Subsequent compact() must fail closed with WAL sequence overflow (no panic/wraparound).
+        let compact_err = store
+            .compact()
+            .expect_err("compact after seq == u64::MAX must fail closed")
+            .to_string();
+        assert!(
+            compact_err.contains("WAL sequence overflow"),
+            "unexpected compact error: {compact_err}"
+        );
+        assert_eq!(store.seq(), u64::MAX);
+        drop(store);
+
+        // Replay of a second record following seq == u64::MAX (even with wrapped seq == 0)
+        // must fail closed in both open() and open_with_recovery().
+        let next_op = WalOp::RecordTaint(TaintRecord {
+            content_sha256: sha256_hex(b"wrapped-entry"),
+            origin_session: "sess-wrap".to_string(),
+            trust: TrustLevel::Untrusted,
+            sensitivity: SensitivityLevel::HighlySensitive,
+            label: "wrap-lbl".to_string(),
+            recorded_at_ms: 1,
+        });
+        let next_hash = compute_wal_hash(0, &snap_hash, &next_op).unwrap();
+        let next_entry = WalEntry {
+            seq: 0,
+            prev_hash: snap_hash,
+            entry_hash: next_hash,
+            op: next_op,
+        };
+        let mut combined = snap_line;
+        serde_json::to_writer(&mut combined, &next_entry).unwrap();
+        combined.push(b'\n');
+        fs::write(&wal_path, &combined).unwrap();
+
+        let replay_err = PersistentStateStore::open(dir.path(), BudgetPolicy::default())
+            .err()
+            .expect("replay after seq == u64::MAX must fail closed")
+            .to_string();
+        assert!(
+            replay_err.contains("WAL sequence overflow"),
+            "unexpected replay error: {replay_err}"
+        );
+
+        let recover_err =
+            PersistentStateStore::open_with_recovery(dir.path(), BudgetPolicy::default())
+                .err()
+                .expect("open_with_recovery after seq == u64::MAX must fail closed")
+                .to_string();
+        assert!(
+            recover_err.contains("WAL sequence overflow"),
+            "unexpected recovery replay error: {recover_err}"
+        );
     }
 }

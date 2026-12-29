@@ -1,10 +1,15 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
-use std::fs;
+use ring::rand::{SecureRandom, SystemRandom};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use veil_proxy::aegis_bridge::run_lv11_aegis_bridge_suite;
 use veil_proxy::anchor::AntiEsrChain;
 use veil_proxy::bench_lv8::run_lv8_m1_fabric_suite;
@@ -190,10 +195,12 @@ fn validate_serve_config_flag_conflicts(args: &ServeArgs) -> Result<()> {
 
 #[derive(clap::Args)]
 struct LaunchdRenderArgs {
+    /// Service role: `hub`, `agent` (non-root LaunchAgent) or `system-daemon` (pre-login System LaunchDaemon)
     #[arg(long, default_value = "hub")]
     role: String,
-    #[arg(long, default_value = "com.veil.proxy.hub")]
-    label: String,
+    /// Launchd label (`com.veil.*`; defaults to role-specific label when omitted)
+    #[arg(long)]
+    label: Option<String>,
     #[arg(long)]
     binary: PathBuf,
     #[arg(long)]
@@ -210,34 +217,60 @@ struct LaunchdRenderArgs {
     l2_alert_uds: Option<PathBuf>,
     #[arg(long, default_value_t = 2)]
     throttle_secs: u32,
+    /// Non-root UserName required for `--role system-daemon` (forbidden for `hub`/`agent`)
+    #[arg(long)]
+    user: Option<String>,
+    /// Optional non-privileged GroupName for `--role system-daemon` (forbidden for `hub`/`agent`)
+    #[arg(long)]
+    group: Option<String>,
     #[arg(long)]
     out: Option<PathBuf>,
 }
 
+fn parse_launchd_domain(domain: &str) -> Result<veil_proxy::launchd_ops::LaunchdDomain> {
+    match domain {
+        "launch-agent" | "launch_agent" | "agent" => {
+            Ok(veil_proxy::launchd_ops::LaunchdDomain::LaunchAgent)
+        }
+        "system-daemon" | "system_daemon" | "daemon" => {
+            Ok(veil_proxy::launchd_ops::LaunchdDomain::SystemDaemon)
+        }
+        _ => Err(anyhow!(
+            "domain must be `launch-agent` or `system-daemon` (got `{domain}`)"
+        )),
+    }
+}
+
 #[derive(Subcommand)]
 enum LaunchdCommand {
-    /// Render a hardened macOS LaunchAgent plist (hub or agent role)
+    /// Render a hardened macOS LaunchAgent (`hub`/`agent`) or pre-login System LaunchDaemon (`system-daemon`) plist
     Render(Box<LaunchdRenderArgs>),
-    /// Validate a macOS LaunchAgent plist (security invariants + plutil -lint on macOS)
+    /// Validate a macOS LaunchAgent or System LaunchDaemon plist (security invariants + plutil -lint on macOS)
     Validate {
         #[arg(long)]
         plist: PathBuf,
+        #[arg(long, default_value = "launch-agent")]
+        domain: String,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Install & bootstrap a non-root LaunchAgent (dry-run by default; pass --apply to execute)
+    /// Install & bootstrap a LaunchAgent or System LaunchDaemon (dry-run by default; pass --apply to execute)
     Install {
         #[arg(long)]
         plist: PathBuf,
+        #[arg(long, default_value = "launch-agent")]
+        domain: String,
         #[arg(long, default_value_t = false)]
         apply: bool,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Bootout & remove a non-root LaunchAgent (dry-run by default; pass --apply to execute)
+    /// Bootout & remove a LaunchAgent or System LaunchDaemon (dry-run by default; pass --apply to execute)
     Uninstall {
         #[arg(long)]
         label: String,
+        #[arg(long, default_value = "launch-agent")]
+        domain: String,
         #[arg(long, default_value_t = false)]
         apply: bool,
         #[arg(long, default_value_t = false)]
@@ -460,10 +493,17 @@ enum Commands {
         #[arg(long)]
         allowed_src: PathBuf,
     },
-    /// Manage macOS LaunchAgent plists, validation, log hygiene/rotation, and lifecycle (Lv 43)
+    /// Manage macOS LaunchAgent & System LaunchDaemon plists, validation, log hygiene/rotation, and lifecycle (Lv 43 / Lv 55)
     Launchd {
         #[command(subcommand)]
         command: LaunchdCommand,
+    },
+    /// Audit and atomically recover a torn-tail WAL after power loss or SIGKILL (fail-closed on mid-file tampering)
+    WalRecover {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Render a `veil-keeper` whitelist AppArmor profile to stdout or file
     RenderKeeperProfile {
@@ -730,11 +770,6 @@ async fn main() -> Result<()> {
             )
             .await?;
             if let Some(rf) = ready_file {
-                if let Some(parent) = rf.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
-                }
                 let pid = std::process::id();
                 let payload = serde_json::json!({
                     "status": "ready",
@@ -745,9 +780,7 @@ async fn main() -> Result<()> {
                     "handoff_socket": effective_handoff_socket.as_ref().map(|p| p.display().to_string()),
                 })
                 .to_string();
-                let tmp = rf.with_extension(format!("pid{pid}.ready.tmp"));
-                fs::write(&tmp, format!("{payload}\n"))?;
-                fs::rename(&tmp, &rf)?;
+                write_ready_file_atomic(&rf, format!("{payload}\n").as_bytes())?;
             }
             eprintln!(
                 "veil-proxy listening on http://{} (reuse_port={}, adoption={})",
@@ -1221,16 +1254,30 @@ async fn main() -> Result<()> {
                     handoff_socket,
                     l2_alert_uds,
                     throttle_secs,
+                    user,
+                    group,
                     out,
                 } = *render_args;
                 let role_enum = match role.as_str() {
                     "hub" => veil_proxy::launchd_ops::LaunchdRole::Hub,
                     "agent" => veil_proxy::launchd_ops::LaunchdRole::Agent,
-                    _ => return Err(anyhow!("role must be `hub` or `agent`")),
+                    "system-daemon" | "system_daemon" => {
+                        veil_proxy::launchd_ops::LaunchdRole::SystemDaemon
+                    }
+                    _ => return Err(anyhow!("role must be `hub`, `agent`, or `system-daemon`")),
                 };
+                let effective_label = label.unwrap_or_else(|| match role_enum {
+                    veil_proxy::launchd_ops::LaunchdRole::Hub => "com.veil.proxy.hub".to_owned(),
+                    veil_proxy::launchd_ops::LaunchdRole::Agent => {
+                        "com.veil.proxy.agent".to_owned()
+                    }
+                    veil_proxy::launchd_ops::LaunchdRole::SystemDaemon => {
+                        "com.veil.proxy.daemon".to_owned()
+                    }
+                });
                 let spec = veil_proxy::launchd_ops::LaunchdProfileSpec {
                     role: role_enum,
-                    label,
+                    label: effective_label,
                     binary_path: binary,
                     config_path: config,
                     state_dir,
@@ -1239,6 +1286,8 @@ async fn main() -> Result<()> {
                     handoff_socket,
                     l2_alert_uds,
                     throttle_interval_secs: throttle_secs,
+                    run_as_user: user,
+                    run_as_group: group,
                 };
                 let xml = veil_proxy::launchd_ops::render_launchd_plist(&spec)?;
                 if let Some(path) = out {
@@ -1247,14 +1296,20 @@ async fn main() -> Result<()> {
                     print!("{xml}");
                 }
             }
-            LaunchdCommand::Validate { plist, json } => {
-                let rep = veil_proxy::launchd_ops::validate_plist_file(&plist)?;
+            LaunchdCommand::Validate {
+                plist,
+                domain,
+                json,
+            } => {
+                let domain_enum = parse_launchd_domain(&domain)?;
+                let rep =
+                    veil_proxy::launchd_ops::validate_plist_file_for_domain(&plist, domain_enum)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
                     println!(
-                        "launchd validate label={} valid={} plutil_ok={}",
-                        rep.label, rep.valid, rep.plutil_ok
+                        "launchd validate domain={:?} label={} valid={} plutil_ok={}",
+                        rep.domain, rep.label, rep.valid, rep.plutil_ok
                     );
                 }
                 if !rep.valid {
@@ -1264,8 +1319,21 @@ async fn main() -> Result<()> {
                     ));
                 }
             }
-            LaunchdCommand::Install { plist, apply, json } => {
-                let rep = veil_proxy::launchd_ops::install_launch_agent(&plist, apply)?;
+            LaunchdCommand::Install {
+                plist,
+                domain,
+                apply,
+                json,
+            } => {
+                let domain_enum = parse_launchd_domain(&domain)?;
+                let rep = match domain_enum {
+                    veil_proxy::launchd_ops::LaunchdDomain::LaunchAgent => {
+                        veil_proxy::launchd_ops::install_launch_agent(&plist, apply)?
+                    }
+                    veil_proxy::launchd_ops::LaunchdDomain::SystemDaemon => {
+                        veil_proxy::launchd_ops::install_launch_daemon(&plist, apply)?
+                    }
+                };
                 if json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
@@ -1275,8 +1343,21 @@ async fn main() -> Result<()> {
                     );
                 }
             }
-            LaunchdCommand::Uninstall { label, apply, json } => {
-                let rep = veil_proxy::launchd_ops::uninstall_launch_agent(&label, apply)?;
+            LaunchdCommand::Uninstall {
+                label,
+                domain,
+                apply,
+                json,
+            } => {
+                let domain_enum = parse_launchd_domain(&domain)?;
+                let rep = match domain_enum {
+                    veil_proxy::launchd_ops::LaunchdDomain::LaunchAgent => {
+                        veil_proxy::launchd_ops::uninstall_launch_agent(&label, apply)?
+                    }
+                    veil_proxy::launchd_ops::LaunchdDomain::SystemDaemon => {
+                        veil_proxy::launchd_ops::uninstall_launch_daemon(&label, apply)?
+                    }
+                };
                 if json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
@@ -1306,6 +1387,23 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Commands::WalRecover { state_dir, json } => {
+            let (_store, report) =
+                PersistentStateStore::open_with_recovery(&state_dir, BudgetPolicy::default())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "wal-recover state_dir={} tail_corrupted={} truncated_tail_bytes={} recovered_seq={} intact_head_hash={} quarantine_sha256={}",
+                    state_dir.display(),
+                    report.tail_corrupted,
+                    report.truncated_tail_bytes,
+                    report.recovered_seq,
+                    report.intact_head_hash,
+                    report.quarantine_sha256.as_deref().unwrap_or("none")
+                );
+            }
+        }
         Commands::RenderKeeperProfile {
             profile_name,
             workspace,
@@ -1327,6 +1425,98 @@ async fn main() -> Result<()> {
                 print!("{rendered}");
             }
         }
+    }
+    Ok(())
+}
+
+static READY_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_ready_tmp_suffix() -> String {
+    let seq = READY_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rnd = [0u8; 16];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut rnd).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        rnd = nanos.to_le_bytes();
+    }
+    format!("{}.{}.{}", std::process::id(), seq, hex::encode(rnd))
+}
+
+fn write_ready_file_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(anyhow!(
+                    "refusing symlink or non-directory ready-file parent {}",
+                    parent.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create ready-file parent {}", parent.display()))?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let parent_meta = fs::symlink_metadata(parent)
+        .with_context(|| format!("stat ready-file parent {}", parent.display()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(anyhow!(
+            "refusing symlink or non-directory ready-file parent {}",
+            parent.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(dst) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(anyhow!(
+                "refusing to overwrite symlink or non-regular ready file {}",
+                dst.display()
+            ));
+        }
+    }
+    let name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid ready-file name {}", dst.display()))?;
+    let tmp_path = parent.join(format!(".{name}.{}.tmp", unique_ready_tmp_suffix()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut tmp = opts
+        .open(&tmp_path)
+        .with_context(|| format!("create temporary ready file {}", tmp_path.display()))?;
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        tmp.set_permissions(fs::Permissions::from_mode(0o600))?;
+        tmp.write_all(bytes)?;
+        tmp.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("atomic rename ready file {}", dst.display()));
+    }
+    #[cfg(unix)]
+    if let Ok(dir_fd) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(parent)
+    {
+        let _ = dir_fd.sync_all();
     }
     Ok(())
 }
@@ -1419,5 +1609,141 @@ mod tests {
         assert!(bare.profile.is_none());
         assert!(bare.workload_id.is_none());
         assert!(bare.inspect_responses.is_none());
+    }
+
+    #[test]
+    fn parses_lv55_system_daemon_and_wal_recover_cli_subcommands() {
+        let render_cli = Cli::try_parse_from([
+            "veil-proxy",
+            "launchd",
+            "render",
+            "--role",
+            "system-daemon",
+            "--user",
+            "_veilproxy",
+            "--group",
+            "_veilproxy",
+            "--binary",
+            "/usr/local/bin/veil-proxy",
+            "--config",
+            "/etc/veil-proxy/veil-proxy.toml",
+            "--state-dir",
+            "/var/lib/veil-proxy",
+            "--log-dir",
+            "/var/log/veil-proxy",
+            "--handoff-socket",
+            "/var/lib/veil-proxy/handoff.sock",
+        ])
+        .expect("parse launchd render system-daemon");
+        match render_cli.command {
+            Commands::Launchd {
+                command: LaunchdCommand::Render(args),
+            } => {
+                assert_eq!(args.role, "system-daemon");
+                assert_eq!(args.user.as_deref(), Some("_veilproxy"));
+                assert_eq!(args.group.as_deref(), Some("_veilproxy"));
+                assert!(args.label.is_none());
+            }
+            _ => panic!("unexpected command variant"),
+        }
+
+        let validate_cli = Cli::try_parse_from([
+            "veil-proxy",
+            "launchd",
+            "validate",
+            "--plist",
+            "/tmp/com.veil.proxy.daemon.plist",
+            "--domain",
+            "system-daemon",
+            "--json",
+        ])
+        .expect("parse launchd validate system-daemon");
+        match validate_cli.command {
+            Commands::Launchd {
+                command: LaunchdCommand::Validate { domain, json, .. },
+            } => {
+                assert_eq!(
+                    parse_launchd_domain(&domain).unwrap(),
+                    veil_proxy::launchd_ops::LaunchdDomain::SystemDaemon
+                );
+                assert!(json);
+            }
+            _ => panic!("unexpected command variant"),
+        }
+
+        let recover_cli = Cli::try_parse_from([
+            "veil-proxy",
+            "wal-recover",
+            "--state-dir",
+            "/tmp/veil-state",
+            "--json",
+        ])
+        .expect("parse wal-recover");
+        match recover_cli.command {
+            Commands::WalRecover { state_dir, json } => {
+                assert_eq!(state_dir, PathBuf::from("/tmp/veil-state"));
+                assert!(json);
+            }
+            _ => panic!("unexpected command variant"),
+        }
+    }
+
+    #[test]
+    fn write_ready_file_atomic_writes_0600_and_rejects_symlinks_without_modifying_target() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Happy path: writes regular file atomically with mode 0600 and no .tmp remnants.
+        let dst = dir.path().join("ready.json");
+        let payload = b"{\"status\":\"ready\"}\n";
+        write_ready_file_atomic(&dst, payload).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            let mode = fs::symlink_metadata(&dst).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "no temporary sibling files may remain");
+
+        // 2. Symlink destination: fails closed without modifying the symlink target.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("victim.txt");
+            fs::write(&target, b"original-untouched").unwrap();
+            let link = dir.path().join("ready-link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let err = write_ready_file_atomic(&link, b"{\"status\":\"overwrite\"}\n")
+                .expect_err("symlink ready-file destination must be rejected")
+                .to_string();
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                b"original-untouched",
+                "symlink target must remain unmodified"
+            );
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink entry must remain untouched"
+            );
+
+            // 3. Symlink parent directory: fails closed without writing into real directory.
+            let real_dir = dir.path().join("real-parent");
+            fs::create_dir(&real_dir).unwrap();
+            let sym_parent = dir.path().join("sym-parent");
+            std::os::unix::fs::symlink(&real_dir, &sym_parent).unwrap();
+            let via_sym = sym_parent.join("ready.json");
+            let err = write_ready_file_atomic(&via_sym, payload)
+                .expect_err("symlink parent directory must be rejected")
+                .to_string();
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+            assert!(!real_dir.join("ready.json").exists());
+        }
     }
 }
