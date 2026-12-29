@@ -60,21 +60,25 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct ServeArgs {
-    /// Optional external TOML configuration file (overrides CLI flags)
+    /// Optional external TOML configuration file (mutually exclusive with CLI runtime/security flags)
     #[arg(long)]
     config: Option<PathBuf>,
-    #[arg(long, default_value = "127.0.0.1:18080")]
-    listen: SocketAddr,
+    /// Loopback listen address (defaults to 127.0.0.1:18080 when --config is omitted)
+    #[arg(long)]
+    listen: Option<SocketAddr>,
     #[arg(long)]
     upstream: Option<String>,
-    #[arg(long, default_value = "./veil-proxy-state")]
-    state_dir: PathBuf,
-    #[arg(long, default_value = "gateway_strict")]
-    profile: String,
+    /// Persistent state directory (defaults to ./veil-proxy-state when --config is omitted)
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Scanner rule profile (defaults to gateway_strict when --config is omitted)
+    #[arg(long)]
+    profile: Option<String>,
     #[arg(long)]
     local_auth_token: Option<String>,
-    #[arg(long, default_value = "default-workload")]
-    workload_id: String,
+    /// Workload identifier (defaults to default-workload when --config is omitted)
+    #[arg(long)]
+    workload_id: Option<String>,
     #[arg(long)]
     broker_handle: Option<String>,
     #[arg(long)]
@@ -96,11 +100,12 @@ struct ServeArgs {
     /// Public key hex file required when --presign-manifest is provided
     #[arg(long)]
     presign_public_key: Option<PathBuf>,
-    /// Minimum acceptable veil-presign epoch when --presign-manifest is provided
-    #[arg(long, default_value_t = 0)]
-    presign_min_epoch: u64,
-    #[arg(long, default_value_t = true)]
-    inspect_responses: bool,
+    /// Minimum acceptable veil-presign epoch when --presign-manifest is provided (defaults to 0)
+    #[arg(long)]
+    presign_min_epoch: Option<u64>,
+    /// Inspect upstream responses for DLP/taint (defaults to true when --config is omitted)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    inspect_responses: Option<bool>,
     /// Enable SO_REUSEPORT on the loopback TCP listener for zero-downtime overlapping reload
     #[arg(long, default_value_t = false)]
     reuse_port: bool,
@@ -116,6 +121,139 @@ struct ServeArgs {
     /// in-flight requests and syncs its WAL, then binds this socket for future reloads)
     #[arg(long)]
     handoff_socket: Option<PathBuf>,
+    /// Optional owner-only Unix domain socket path to receive L2 NDJSON alerts from veil-blackhole
+    #[arg(long)]
+    l2_alert_uds: Option<PathBuf>,
+}
+
+fn validate_serve_config_flag_conflicts(args: &ServeArgs) -> Result<()> {
+    if args.config.is_none() {
+        return Ok(());
+    }
+    let mut rejected_flags = Vec::new();
+    if args.listen.is_some() {
+        rejected_flags.push("--listen");
+    }
+    if args.upstream.is_some() {
+        rejected_flags.push("--upstream");
+    }
+    if args.state_dir.is_some() {
+        rejected_flags.push("--state-dir");
+    }
+    if args.profile.is_some() {
+        rejected_flags.push("--profile");
+    }
+    if args.workload_id.is_some() {
+        rejected_flags.push("--workload-id");
+    }
+    if args.allow_insecure_http_loopback {
+        rejected_flags.push("--allow-insecure-http-loopback");
+    }
+    if args.inspect_responses.is_some() {
+        rejected_flags.push("--inspect-responses");
+    }
+    if args.presign_manifest.is_some() {
+        rejected_flags.push("--presign-manifest");
+    }
+    if args.presign_public_key.is_some() {
+        rejected_flags.push("--presign-public-key");
+    }
+    if args.presign_min_epoch.is_some() {
+        rejected_flags.push("--presign-min-epoch");
+    }
+    if args.broker_handle.is_some() {
+        rejected_flags.push("--broker-handle");
+    }
+    if args.broker_secret_env.is_some() {
+        rejected_flags.push("--broker-secret-env");
+    }
+    if args.enable_mcp_gate {
+        rejected_flags.push("--enable-mcp-gate");
+    }
+    if args.mcp_pin_store.is_some() {
+        rejected_flags.push("--mcp-pin-store");
+    }
+    if args.local_auth_token.is_some() {
+        rejected_flags.push("--local-auth-token");
+    }
+    if args.upstream_ca_pem.is_some() {
+        rejected_flags.push("--upstream-ca-pem");
+    }
+    if !rejected_flags.is_empty() {
+        return Err(anyhow!(
+            "refusing to silently ignore CLI flag(s) [{}] when --config is set; configure them in veil-proxy.toml or omit --config",
+            rejected_flags.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+#[derive(clap::Args)]
+struct LaunchdRenderArgs {
+    #[arg(long, default_value = "hub")]
+    role: String,
+    #[arg(long, default_value = "com.veil.proxy.hub")]
+    label: String,
+    #[arg(long)]
+    binary: PathBuf,
+    #[arg(long)]
+    config: PathBuf,
+    #[arg(long)]
+    state_dir: PathBuf,
+    #[arg(long)]
+    log_dir: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:18080")]
+    listen: SocketAddr,
+    #[arg(long)]
+    handoff_socket: PathBuf,
+    #[arg(long)]
+    l2_alert_uds: Option<PathBuf>,
+    #[arg(long, default_value_t = 2)]
+    throttle_secs: u32,
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum LaunchdCommand {
+    /// Render a hardened macOS LaunchAgent plist (hub or agent role)
+    Render(Box<LaunchdRenderArgs>),
+    /// Validate a macOS LaunchAgent plist (security invariants + plutil -lint on macOS)
+    Validate {
+        #[arg(long)]
+        plist: PathBuf,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Install & bootstrap a non-root LaunchAgent (dry-run by default; pass --apply to execute)
+    Install {
+        #[arg(long)]
+        plist: PathBuf,
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Bootout & remove a non-root LaunchAgent (dry-run by default; pass --apply to execute)
+    Uninstall {
+        #[arg(long)]
+        label: String,
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Harden a service log/state directory (0700 + Spotlight/Time Machine exclusion) & rotate logs
+    RotateLogs {
+        #[arg(long)]
+        log_dir: PathBuf,
+        #[arg(long, default_value_t = 10 * 1024 * 1024)]
+        max_bytes: u64,
+        #[arg(long, default_value_t = 3)]
+        keep: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -322,6 +460,11 @@ enum Commands {
         #[arg(long)]
         allowed_src: PathBuf,
     },
+    /// Manage macOS LaunchAgent plists, validation, log hygiene/rotation, and lifecycle (Lv 43)
+    Launchd {
+        #[command(subcommand)]
+        command: LaunchdCommand,
+    },
     /// Render a `veil-keeper` whitelist AppArmor profile to stdout or file
     RenderKeeperProfile {
         #[arg(long)]
@@ -344,6 +487,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Serve(serve_args) => {
+            // Validate static CLI arguments BEFORE taking over any live listener FD via
+            // systemd/launchd/SCM_RIGHTS so a mistyped reload command can never steal and drop
+            // a running daemon's listening socket.
+            validate_serve_config_flag_conflicts(&serve_args)?;
+
             let ServeArgs {
                 config,
                 listen,
@@ -366,43 +514,17 @@ async fn main() -> Result<()> {
                 graceful_shutdown_secs,
                 ready_file,
                 handoff_socket,
+                l2_alert_uds,
             } = *serve_args;
 
-            // Validate static CLI arguments BEFORE taking over any live listener FD via
-            // systemd/launchd/SCM_RIGHTS so a mistyped reload command can never steal and drop
-            // a running daemon's listening socket.
+            let listen = listen.unwrap_or_else(|| "127.0.0.1:18080".parse().unwrap());
+            let state_dir = state_dir.unwrap_or_else(|| PathBuf::from("./veil-proxy-state"));
+            let profile = profile.unwrap_or_else(|| "gateway_strict".to_owned());
+            let workload_id = workload_id.unwrap_or_else(|| "default-workload".to_owned());
+            let presign_min_epoch = presign_min_epoch.unwrap_or(0);
+            let inspect_responses = inspect_responses.unwrap_or(true);
+
             let loaded_file_cfg = if let Some(cfg_path) = config.as_deref() {
-                let mut rejected_flags = Vec::new();
-                if presign_manifest.is_some() {
-                    rejected_flags.push("--presign-manifest");
-                }
-                if presign_public_key.is_some() {
-                    rejected_flags.push("--presign-public-key");
-                }
-                if broker_handle.is_some() {
-                    rejected_flags.push("--broker-handle");
-                }
-                if broker_secret_env.is_some() {
-                    rejected_flags.push("--broker-secret-env");
-                }
-                if enable_mcp_gate {
-                    rejected_flags.push("--enable-mcp-gate");
-                }
-                if mcp_pin_store.is_some() {
-                    rejected_flags.push("--mcp-pin-store");
-                }
-                if local_auth_token.is_some() {
-                    rejected_flags.push("--local-auth-token");
-                }
-                if upstream_ca_pem.is_some() {
-                    rejected_flags.push("--upstream-ca-pem");
-                }
-                if !rejected_flags.is_empty() {
-                    return Err(anyhow!(
-                        "refusing to silently ignore CLI security flag(s) [{}] when --config is set; configure them in veil-proxy.toml or omit --config",
-                        rejected_flags.join(", ")
-                    ));
-                }
                 let file_cfg = ProxyConfigFile::load_from_path(cfg_path)?;
                 let base_dir = cfg_path
                     .parent()
@@ -485,6 +607,10 @@ async fn main() -> Result<()> {
                     (None, "cold_bind")
                 };
 
+            let configured_state_dir = loaded_file_cfg
+                .as_ref()
+                .map(|(c, _)| c.persistence.state_dir.clone())
+                .unwrap_or_else(|| state_dir.clone());
             let (state, live_runtime, listener_opts) = if let Some((file_cfg, base_dir)) =
                 loaded_file_cfg
             {
@@ -578,6 +704,24 @@ async fn main() -> Result<()> {
                 };
                 (gw_state, None, opts)
             };
+            #[cfg(unix)]
+            let l2_alert_sink_handle = if let Some(uds_path) = l2_alert_uds {
+                let audit_log = configured_state_dir.join("l2-alerts.jsonl");
+                let status_snap = configured_state_dir.join("l2-alerts-status.json");
+                let sink_state = veil_proxy::l2_alert_sink::L2AlertSinkState::new(
+                    veil_proxy::l2_alert_sink::DEFAULT_RING_CAPACITY,
+                    Some(audit_log),
+                    Some(status_snap),
+                );
+                Some(veil_proxy::l2_alert_sink::spawn_l2_alert_sink(
+                    uds_path, sink_state,
+                )?)
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let _ = l2_alert_uds;
+
             let gw = spawn_gateway_with_handoff(
                 state,
                 listener_opts,
@@ -618,6 +762,10 @@ async fn main() -> Result<()> {
                 }
             }
             // Drain all in-flight HTTP requests FIRST while live runtime hooks/sinks remain active.
+            #[cfg(unix)]
+            if let Some(sink_handle) = l2_alert_sink_handle {
+                sink_handle.shutdown().await;
+            }
             gw.shutdown().await;
             if let Some(rt) = live_runtime {
                 rt.shutdown().await;
@@ -1060,6 +1208,104 @@ async fn main() -> Result<()> {
                 return Err(anyhow!("Lv10M3Suite failed"));
             }
         }
+        Commands::Launchd { command } => match command {
+            LaunchdCommand::Render(render_args) => {
+                let LaunchdRenderArgs {
+                    role,
+                    label,
+                    binary,
+                    config,
+                    state_dir,
+                    log_dir,
+                    listen,
+                    handoff_socket,
+                    l2_alert_uds,
+                    throttle_secs,
+                    out,
+                } = *render_args;
+                let role_enum = match role.as_str() {
+                    "hub" => veil_proxy::launchd_ops::LaunchdRole::Hub,
+                    "agent" => veil_proxy::launchd_ops::LaunchdRole::Agent,
+                    _ => return Err(anyhow!("role must be `hub` or `agent`")),
+                };
+                let spec = veil_proxy::launchd_ops::LaunchdProfileSpec {
+                    role: role_enum,
+                    label,
+                    binary_path: binary,
+                    config_path: config,
+                    state_dir,
+                    log_dir,
+                    listen_addr: listen,
+                    handoff_socket,
+                    l2_alert_uds,
+                    throttle_interval_secs: throttle_secs,
+                };
+                let xml = veil_proxy::launchd_ops::render_launchd_plist(&spec)?;
+                if let Some(path) = out {
+                    veil_proxy::launchd_ops::write_plist_atomic(&path, xml.as_bytes())?;
+                } else {
+                    print!("{xml}");
+                }
+            }
+            LaunchdCommand::Validate { plist, json } => {
+                let rep = veil_proxy::launchd_ops::validate_plist_file(&plist)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "launchd validate label={} valid={} plutil_ok={}",
+                        rep.label, rep.valid, rep.plutil_ok
+                    );
+                }
+                if !rep.valid {
+                    return Err(anyhow!(
+                        "launchd plist validation failed: {}",
+                        rep.errors.join("; ")
+                    ));
+                }
+            }
+            LaunchdCommand::Install { plist, apply, json } => {
+                let rep = veil_proxy::launchd_ops::install_launch_agent(&plist, apply)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "launchd install label={} applied={} detail={}",
+                        rep.label, rep.applied, rep.detail
+                    );
+                }
+            }
+            LaunchdCommand::Uninstall { label, apply, json } => {
+                let rep = veil_proxy::launchd_ops::uninstall_launch_agent(&label, apply)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "launchd uninstall label={} applied={} detail={}",
+                        rep.label, rep.applied, rep.detail
+                    );
+                }
+            }
+            LaunchdCommand::RotateLogs {
+                log_dir,
+                max_bytes,
+                keep,
+                json,
+            } => {
+                veil_proxy::launchd_ops::harden_service_dir(&log_dir)?;
+                let rep = veil_proxy::launchd_ops::rotate_logs(&log_dir, max_bytes, keep)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "launchd rotate-logs dir={} rotated={} skipped={}",
+                        rep.log_dir,
+                        rep.rotated_files.len(),
+                        rep.skipped_files.len()
+                    );
+                }
+            }
+        },
         Commands::RenderKeeperProfile {
             profile_name,
             workspace,
@@ -1102,5 +1348,76 @@ async fn wait_for_shutdown_signal() -> Result<()> {
     {
         tokio::signal::ctrl_c().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_serve(args: &[&str]) -> ServeArgs {
+        let mut argv = vec!["veil-proxy", "serve"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv).expect("cli parse").command {
+            Commands::Serve(s) => *s,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn config_rejects_all_silently_ignored_cli_flags_fail_closed() {
+        // Operational flags honored alongside --config remain allowed.
+        let ok = parse_serve(&[
+            "--config",
+            "/tmp/veil-proxy.toml",
+            "--handoff-socket",
+            "/tmp/handoff.sock",
+            "--l2-alert-uds",
+            "/tmp/l2.sock",
+            "--ready-file",
+            "/tmp/ready.json",
+            "--graceful-shutdown-secs",
+            "10",
+            "--reuse-port",
+        ]);
+        assert!(validate_serve_config_flag_conflicts(&ok).is_ok());
+
+        // Each silently-ignored flag must fail closed when combined with --config.
+        let conflicting: &[(&[&str], &str)] = &[
+            (&["--listen", "127.0.0.1:19090"], "--listen"),
+            (&["--upstream", "https://api.example.com"], "--upstream"),
+            (&["--state-dir", "/tmp/state"], "--state-dir"),
+            (&["--profile", "full_default"], "--profile"),
+            (&["--workload-id", "agent-a"], "--workload-id"),
+            (
+                &["--allow-insecure-http-loopback"],
+                "--allow-insecure-http-loopback",
+            ),
+            (&["--inspect-responses=false"], "--inspect-responses"),
+            (&["--inspect-responses"], "--inspect-responses"),
+            (&["--presign-min-epoch", "5"], "--presign-min-epoch"),
+            (&["--enable-mcp-gate"], "--enable-mcp-gate"),
+        ];
+        for (extra, expected_flag) in conflicting {
+            let mut argv = vec!["--config", "/tmp/veil-proxy.toml"];
+            argv.extend_from_slice(extra);
+            let parsed = parse_serve(&argv);
+            let err = validate_serve_config_flag_conflicts(&parsed)
+                .expect_err("conflicting flag with --config must fail closed")
+                .to_string();
+            assert!(
+                err.contains(expected_flag),
+                "error `{err}` should mention {expected_flag}"
+            );
+        }
+
+        // Bare CLI mode without --config remains valid and preserves Option defaults.
+        let bare = parse_serve(&["--upstream", "https://api.example.com"]);
+        assert!(validate_serve_config_flag_conflicts(&bare).is_ok());
+        assert!(bare.listen.is_none());
+        assert!(bare.state_dir.is_none());
+        assert!(bare.profile.is_none());
+        assert!(bare.workload_id.is_none());
+        assert!(bare.inspect_responses.is_none());
     }
 }
