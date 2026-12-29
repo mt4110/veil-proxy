@@ -742,10 +742,7 @@ pub fn is_valid_ed25519_public_key_bytes(pk: &[u8; 32]) -> bool {
     }
 
     let x_bytes = fe_to_canonical_bytes(x);
-    if x_bytes == [0u8; 32] && x_0 == 1 {
-        return false;
-    }
-    true
+    !(x_bytes == [0u8; 32] && x_0 == 1)
 }
 
 fn is_openssh_ed25519_pubkey_wire_b64(s: &str) -> bool {
