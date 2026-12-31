@@ -4,7 +4,9 @@
 //! Explicitly separates two verification tiers:
 //! - **Tier A — Direct Production-Code Proofs**: Functions in this crate called directly by
 //!   `veil-proxy` production code (`validate_upstream_url_parts`, `is_imds_or_metadata_host`,
-//!   `check_json_nesting_depth`), formally proven against symbolic byte/host inputs.
+//!   `check_json_nesting_depth`, `wal_classify_corrupt_line`, `wal_next_seq`,
+//!   `wal_wal_size_allowed`, `wal_step_persistent_lock`), formally proven against symbolic
+//!   byte/host/state inputs.
 //! - **Tier B — Policy Decision Specification Models** (13 Lv 8–13 harnesses): Pure state-machine
 //!   specifications verifying monotonicity, non-escalation, BFT quorum intersection, Aegis
 //!   gap-latching, release admission, and active-deception bounds.
@@ -1325,6 +1327,114 @@ pub fn check_json_nesting_depth(bytes: &[u8], max_depth: usize) -> bool {
     true
 }
 
+/// Hard 64 MiB upper bound on WAL file size enforced before and after reading (`INV-61.3`).
+pub const MAX_WAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Disposition for a syntactically corrupt (invalid UTF-8 or invalid JSON `WalEntry`) WAL line
+/// encountered during `PersistentStateStore::open_with_recovery` (`INV-61.1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalCorruptLineDisposition {
+    RecoverTornTail,
+    FailClosed,
+}
+
+/// Direct production helper: classifies a corrupt WAL line during `open_with_recovery` (`INV-61.1`).
+///
+/// Strictly permits torn-tail truncation (`RecoverTornTail`) ONLY when:
+/// - `!has_newline` (incomplete EOF write with no terminating `\n`),
+/// - `is_last_non_blank` (no subsequent non-blank WAL lines; mid-file corruption is rejected),
+/// - `intact_seq > 0` (at least one verified hash-chained record precedes the torn tail), and
+/// - `!is_sole_compaction_snapshot` (never wipe a sole compaction snapshot WAL to 0 bytes).
+///
+/// Any `\n`-terminated corrupt tail, mid-file corruption, `intact_seq == 0`, or sole compaction
+/// snapshot corruption returns `FailClosed`.
+pub fn wal_classify_corrupt_line(
+    is_last_non_blank: bool,
+    has_newline: bool,
+    intact_seq: u64,
+    is_sole_compaction_snapshot: bool,
+) -> WalCorruptLineDisposition {
+    if !has_newline && is_last_non_blank && intact_seq > 0 && !is_sole_compaction_snapshot {
+        WalCorruptLineDisposition::RecoverTornTail
+    } else {
+        WalCorruptLineDisposition::FailClosed
+    }
+}
+
+/// Direct production helper: computes the next monotonic WAL sequence number (`INV-61.3`),
+/// returning `None` (fail-closed) when `current_seq == u64::MAX` to prevent sequence wraparound.
+pub fn wal_next_seq(current_seq: u64) -> Option<u64> {
+    current_seq.checked_add(1)
+}
+
+/// Direct production helper: enforces `bytes <= MAX_WAL_BYTES` (64 MiB) (`INV-61.3`).
+pub fn wal_wal_size_allowed(bytes: u64) -> bool {
+    bytes <= MAX_WAL_BYTES
+}
+
+/// Persistent exfiltration-budget violation classification (`INV-61.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalPersistentViolation {
+    None,
+    AlreadyLocked,
+    EntropyBytesExceeded,
+    EntropyBitsExceeded,
+    ChunkQuotaExceeded,
+}
+
+/// Monotonic lock transition & violation classification returned by `wal_step_persistent_lock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalLockStepOutcome {
+    pub next_locked: bool,
+    pub violation: WalPersistentViolation,
+}
+
+/// Direct production helper: evaluates the monotonic `persistent_locked` latch transition and
+/// persistent-quota violation classification across live egress updates, WAL replay,
+/// compaction snapshot restoration, and torn-tail recovery (`INV-61.2`).
+///
+/// Once `prev_locked == true`, `next_locked` is strictly irreversible (`true` for all inputs).
+#[allow(clippy::too_many_arguments)]
+pub fn wal_step_persistent_lock(
+    prev_locked: bool,
+    high_entropy_bytes: u64,
+    next_p_bytes: u64,
+    max_p_bytes: u64,
+    high_entropy_bits: u64,
+    next_p_bits: u64,
+    max_p_bits: u64,
+    chunk_count: u64,
+    next_p_chunks: u64,
+    max_p_chunks: u64,
+) -> WalLockStepOutcome {
+    if prev_locked {
+        WalLockStepOutcome {
+            next_locked: true,
+            violation: WalPersistentViolation::AlreadyLocked,
+        }
+    } else if high_entropy_bytes > 0 && next_p_bytes > max_p_bytes {
+        WalLockStepOutcome {
+            next_locked: true,
+            violation: WalPersistentViolation::EntropyBytesExceeded,
+        }
+    } else if high_entropy_bits > 0 && next_p_bits > max_p_bits {
+        WalLockStepOutcome {
+            next_locked: true,
+            violation: WalPersistentViolation::EntropyBitsExceeded,
+        }
+    } else if chunk_count > 0 && next_p_chunks > max_p_chunks {
+        WalLockStepOutcome {
+            next_locked: true,
+            violation: WalPersistentViolation::ChunkQuotaExceeded,
+        }
+    } else {
+        WalLockStepOutcome {
+            next_locked: false,
+            violation: WalPersistentViolation::None,
+        }
+    }
+}
+
 #[cfg(kani)]
 mod direct_prod_kani_proofs {
     use super::*;
@@ -1407,6 +1517,200 @@ mod direct_prod_kani_proofs {
         // Construct concrete depth-5 payload `[[[[[` -> must always fail for max_depth <= 4.
         let deep = [b'[', b'[', b'[', b'[', b'[', b']'];
         assert!(!check_json_nesting_depth(&deep, max_depth));
+    }
+
+    /// Direct Production Proof 16: `wal_classify_corrupt_line` permits torn-tail recovery ONLY
+    /// on a non-`\n`-terminated final non-blank line with `intact_seq > 0` and
+    /// `!is_sole_compaction_snapshot`; mid-file corruption, `\n`-terminated corrupt tails,
+    /// `intact_seq == 0`, and sole compaction snapshot corruption ALWAYS return `FailClosed`.
+    #[kani::proof]
+    fn proof_prod_wal_classify_corrupt_line_torn_tail_and_fail_closed() {
+        let is_last_non_blank: bool = kani::any();
+        let has_newline: bool = kani::any();
+        let intact_seq: u64 = kani::any();
+        let is_sole_compaction_snapshot: bool = kani::any();
+
+        let verdict = wal_classify_corrupt_line(
+            is_last_non_blank,
+            has_newline,
+            intact_seq,
+            is_sole_compaction_snapshot,
+        );
+
+        if !is_last_non_blank {
+            assert!(verdict == WalCorruptLineDisposition::FailClosed);
+        }
+        if has_newline {
+            assert!(verdict == WalCorruptLineDisposition::FailClosed);
+        }
+        if intact_seq == 0 {
+            assert!(verdict == WalCorruptLineDisposition::FailClosed);
+        }
+        if is_sole_compaction_snapshot {
+            assert!(verdict == WalCorruptLineDisposition::FailClosed);
+        }
+
+        let eligible =
+            !has_newline && is_last_non_blank && intact_seq > 0 && !is_sole_compaction_snapshot;
+        assert!((verdict == WalCorruptLineDisposition::RecoverTornTail) == eligible);
+    }
+
+    /// Direct Production Proof 17: `wal_step_persistent_lock` is strictly monotonic
+    /// (`prev_locked == true` never unlocks) and trips `next_locked = true` with a non-`None`
+    /// violation whenever any active persistent entropy/chunk quota is exceeded.
+    #[kani::proof]
+    fn proof_prod_wal_persistent_lock_step_monotonic_and_sound() {
+        let prev_locked: bool = kani::any();
+        let he_bytes: u64 = kani::any();
+        let next_p_bytes: u64 = kani::any();
+        let max_p_bytes: u64 = kani::any();
+        let he_bits: u64 = kani::any();
+        let next_p_bits: u64 = kani::any();
+        let max_p_bits: u64 = kani::any();
+        let chunks: u64 = kani::any();
+        let next_p_chunks: u64 = kani::any();
+        let max_p_chunks: u64 = kani::any();
+
+        let out = wal_step_persistent_lock(
+            prev_locked,
+            he_bytes,
+            next_p_bytes,
+            max_p_bytes,
+            he_bits,
+            next_p_bits,
+            max_p_bits,
+            chunks,
+            next_p_chunks,
+            max_p_chunks,
+        );
+
+        if prev_locked {
+            assert!(out.next_locked);
+            assert!(out.violation == WalPersistentViolation::AlreadyLocked);
+        }
+
+        let quota_exceeded = (he_bytes > 0 && next_p_bytes > max_p_bytes)
+            || (he_bits > 0 && next_p_bits > max_p_bits)
+            || (chunks > 0 && next_p_chunks > max_p_chunks);
+        if quota_exceeded {
+            assert!(out.next_locked);
+            assert!(out.violation != WalPersistentViolation::None);
+        }
+
+        assert!(out.next_locked == (prev_locked || quota_exceeded));
+        assert!((out.violation == WalPersistentViolation::None) == !out.next_locked);
+    }
+
+    /// Direct Production Proof 18: `persistent_locked` is strictly irreversible across arbitrary
+    /// multi-step sequences of live egress updates, WAL replay, compaction snapshot restoration
+    /// (even under arbitrary policy threshold changes), and torn-tail recovery.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_prod_wal_persistent_lock_irreversible_across_lifecycle() {
+        let max_bytes: u64 = kani::any();
+        let max_bits: u64 = kani::any();
+        let max_chunks: u64 = kani::any();
+
+        let mut locked: bool = kani::any();
+        let mut p_bytes: u64 = kani::any();
+        let mut p_bits: u64 = kani::any();
+        let mut p_chunks: u64 = kani::any();
+        let mut seq: u64 = kani::any();
+        kani::assume(seq > 0 && seq < u64::MAX - 8);
+
+        let mut step: usize = 0;
+        while step < 4 {
+            let was_locked = locked;
+            let op_kind: u8 = kani::any();
+            match op_kind & 0b11 {
+                0 | 2 => {
+                    // Live RecordEgress (0) or WAL Replay of RecordEgress (2)
+                    let d_bytes: u64 = kani::any();
+                    let d_bits: u64 = kani::any();
+                    let d_chunks: u64 = kani::any();
+                    let next_s = wal_next_seq(seq);
+                    assert!(next_s.is_some());
+                    if let Some(s) = next_s {
+                        assert!(s > seq);
+                        seq = s;
+                    }
+                    p_bytes = p_bytes.saturating_add(d_bytes);
+                    p_bits = p_bits.saturating_add(d_bits);
+                    p_chunks = p_chunks.saturating_add(d_chunks);
+                    let out = wal_step_persistent_lock(
+                        locked, d_bytes, p_bytes, max_bytes, d_bits, p_bits, max_bits, d_chunks,
+                        p_chunks, max_chunks,
+                    );
+                    locked = out.next_locked;
+                }
+                1 => {
+                    // CompactionSnapshot + reload (even with arbitrarily relaxed policy caps)
+                    let alt_max_bytes: u64 = kani::any();
+                    let alt_max_bits: u64 = kani::any();
+                    let alt_max_chunks: u64 = kani::any();
+                    let next_s = wal_next_seq(seq);
+                    assert!(next_s.is_some());
+                    if let Some(s) = next_s {
+                        seq = s;
+                    }
+                    let out = wal_step_persistent_lock(
+                        locked,
+                        p_bytes,
+                        p_bytes,
+                        alt_max_bytes,
+                        p_bits,
+                        p_bits,
+                        alt_max_bits,
+                        p_chunks,
+                        p_chunks,
+                        alt_max_chunks,
+                    );
+                    locked = out.next_locked;
+                }
+                _ => {
+                    // Torn-tail crash classification after committed `seq`
+                    let is_last: bool = kani::any();
+                    let has_nl: bool = kani::any();
+                    let is_sole: bool = kani::any();
+                    let disp = wal_classify_corrupt_line(is_last, has_nl, seq, is_sole);
+                    if disp == WalCorruptLineDisposition::RecoverTornTail {
+                        assert!(!has_nl && is_last && seq > 0 && !is_sole);
+                    }
+                }
+            }
+            if was_locked {
+                assert!(locked);
+            }
+            step += 1;
+        }
+    }
+
+    /// Direct Production Proof 19: `wal_next_seq` strictly rejects `u64::MAX` overflow fail-closed
+    /// (preventing sequence wraparound to 0), and `wal_wal_size_allowed` enforces the exact
+    /// 64 MiB (`MAX_WAL_BYTES`) upper bound.
+    #[kani::proof]
+    fn proof_prod_wal_seq_saturation_and_max_size_bound() {
+        let seq: u64 = kani::any();
+        let bytes: u64 = kani::any();
+
+        assert!(wal_next_seq(u64::MAX).is_none());
+        match wal_next_seq(seq) {
+            Some(next) => {
+                assert!(seq < u64::MAX);
+                assert!(next > seq);
+                assert!(next == seq + 1);
+            }
+            None => {
+                assert!(seq == u64::MAX);
+            }
+        }
+
+        assert!(MAX_WAL_BYTES == 64 * 1024 * 1024);
+        assert!(wal_wal_size_allowed(0));
+        assert!(wal_wal_size_allowed(MAX_WAL_BYTES));
+        assert!(!wal_wal_size_allowed(MAX_WAL_BYTES + 1));
+        assert!(!wal_wal_size_allowed(u64::MAX));
+        assert!(wal_wal_size_allowed(bytes) == (bytes <= MAX_WAL_BYTES));
     }
 }
 
@@ -1496,5 +1800,43 @@ mod tests {
         assert!(check_json_nesting_depth(b"{\"a\":[1,2]}", 2));
         assert!(!check_json_nesting_depth(b"[[[1]]]", 2));
         assert!(check_json_nesting_depth(b"\"[[[[[[[[\"", 1));
+
+        // Direct production WAL recovery & persistent-lock checks
+        assert_eq!(
+            wal_classify_corrupt_line(true, false, 1, false),
+            WalCorruptLineDisposition::RecoverTornTail
+        );
+        assert_eq!(
+            wal_classify_corrupt_line(true, true, 2, false),
+            WalCorruptLineDisposition::FailClosed
+        );
+        assert_eq!(
+            wal_classify_corrupt_line(false, false, 2, false),
+            WalCorruptLineDisposition::FailClosed
+        );
+        assert_eq!(
+            wal_classify_corrupt_line(true, false, 0, false),
+            WalCorruptLineDisposition::FailClosed
+        );
+        assert_eq!(
+            wal_classify_corrupt_line(true, false, 1, true),
+            WalCorruptLineDisposition::FailClosed
+        );
+        assert_eq!(wal_next_seq(0), Some(1));
+        assert_eq!(wal_next_seq(u64::MAX - 1), Some(u64::MAX));
+        assert_eq!(wal_next_seq(u64::MAX), None);
+        assert!(wal_wal_size_allowed(MAX_WAL_BYTES));
+        assert!(!wal_wal_size_allowed(MAX_WAL_BYTES + 1));
+
+        let locked_step = wal_step_persistent_lock(false, 16, 36, 28, 50, 110, 100, 1, 2, 5);
+        assert!(locked_step.next_locked);
+        assert_eq!(
+            locked_step.violation,
+            WalPersistentViolation::EntropyBytesExceeded
+        );
+        let stay_locked =
+            wal_step_persistent_lock(true, 0, 0, u64::MAX, 0, 0, u64::MAX, 0, 0, u64::MAX);
+        assert!(stay_locked.next_locked);
+        assert_eq!(stay_locked.violation, WalPersistentViolation::AlreadyLocked);
     }
 }
