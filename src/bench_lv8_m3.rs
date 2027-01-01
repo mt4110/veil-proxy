@@ -249,6 +249,7 @@ pub async fn run_lv8_m3_suite(work_dir: &Path) -> Result<Lv8M3Report> {
             workload_id: "lv8-f05-ctrl".to_string(),
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
+            ..Default::default()
         },
         scanner.clone(),
         CredentialBroker::default(),
@@ -288,6 +289,7 @@ pub async fn run_lv8_m3_suite(work_dir: &Path) -> Result<Lv8M3Report> {
             workload_id: "lv8-f05-after".to_string(),
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
+            ..Default::default()
         },
         scanner,
         CredentialBroker::default(),

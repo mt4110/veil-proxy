@@ -9,8 +9,9 @@ use crate::stealth::{MAX_WINDOW_BYTES, MAX_WINDOW_FRAGMENTS};
 use anyhow::{anyhow, Context, Result};
 use ring::digest::{Context as ShaContext, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -20,12 +21,202 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 pub use veil_formal_model::MAX_WAL_BYTES;
 use veil_formal_model::{
-    wal_classify_corrupt_line, wal_next_seq, wal_step_persistent_lock, wal_wal_size_allowed,
-    WalCorruptLineDisposition, WalPersistentViolation,
+    authorize_unlock_destination, slab_lru_clamped_capacity, slab_lru_head_key,
+    slab_lru_insert_at_front, slab_lru_touch_front, slab_lru_walk_mru, wal_classify_corrupt_line,
+    wal_next_seq, wal_step_persistent_lock, wal_wal_size_allowed, LruSlabSlot,
+    PersistenceBudgetLimits, SlabInsertOutcome, SlabLruState, UnlockAuthInput,
+    WalCorruptLineDisposition, WalPersistentViolation, MAX_UNLOCK_GRANT_TTL_SECS,
 };
+use zeroize::Zeroizing;
 
 const WAL_CHAIN_DOMAIN: &[u8] = b"veil-proxy-wal-v1\0";
+pub const EXEMPT_LRU_DOMAIN: &[u8] = b"veil-proxy-exempt-lru-v1\0";
+pub const EXEMPT_KIND_ARTIFACT: u8 = b'A';
+pub const EXEMPT_KIND_UUID: u8 = b'U';
+pub const DEFAULT_EXEMPT_DEDUP_LRU_CAP: usize =
+    PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_DEFAULT as usize;
+pub const UNLOCK_GRANT_SCHEMA_VERSION: &str = "veil-proxy-unlock-grant-v1";
+pub const UNLOCK_AUDIT_SCHEMA_VERSION: &str = "veil-proxy-unlock-audit-v1";
+const UNLOCK_GRANT_SIGNING_DOMAIN: &[u8] = b"VEIL_PROXY_UNLOCK_GRANT_V1\0";
+const UNLOCK_AUDIT_CHAIN_DOMAIN: &[u8] = b"veil-proxy-unlock-audit-v1\0";
+const MAX_KEY_FILE_BYTES: u64 = 8 * 1024;
+const MAX_GRANT_FILE_BYTES: u64 = 16 * 1024;
+const MAX_UNLOCK_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
 static WAL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Compute a domain-separated SHA-256 digest for an exempted binary artifact (`b'A'`)
+/// or RFC 4122 UUID / Crockford ULID (`b'U'`). Plaintext tokens are never stored in the LRU.
+pub fn compute_exempt_token_digest(kind: u8, token_bytes: &[u8]) -> [u8; 32] {
+    let mut ctx = ShaContext::new(&SHA256);
+    ctx.update(EXEMPT_LRU_DOMAIN);
+    ctx.update(&[kind]);
+    ctx.update(token_bytes);
+    let digest = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Zero-dependency, safe (`unsafe`-free) O(1) bounded LRU cache storing ONLY 32-byte
+/// domain-separated SHA-256 digests per `(workload_id, destination)`.
+///
+/// Backed by a `HashMap<[u8; 32], usize>` index delegating ALL doubly-linked list,
+/// eviction, capacity-bound, and MRU-walk transitions directly to `veil_formal_model`'s
+/// Kani-verified production slab core (`SlabLruState`, `LruSlabSlot`, `slab_lru_*`).
+#[derive(Clone, Debug)]
+pub struct BoundedDigestLru {
+    index: HashMap<[u8; 32], usize>,
+    slots: Vec<LruSlabSlot<[u8; 32]>>,
+    slab: SlabLruState,
+}
+
+impl Default for BoundedDigestLru {
+    fn default() -> Self {
+        Self::new(DEFAULT_EXEMPT_DEDUP_LRU_CAP)
+    }
+}
+
+impl BoundedDigestLru {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            slab: SlabLruState::new(capacity),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.slab.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.slab.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slab.is_empty()
+    }
+
+    pub fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.slab.capacity > 0 && self.index.contains_key(digest)
+    }
+
+    pub fn is_mru_head(&self, digest: &[u8; 32]) -> bool {
+        slab_lru_head_key(&self.slab, &self.slots).as_ref() == Some(digest)
+    }
+
+    pub fn clear(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+        self.slab.clear();
+    }
+
+    /// Promotes an existing digest to MRU in O(1). Returns `true` if present.
+    pub fn touch(&mut self, digest: &[u8; 32]) -> bool {
+        if self.slab.capacity == 0 {
+            return false;
+        }
+        if let Some(&idx) = self.index.get(digest) {
+            slab_lru_touch_front(&mut self.slab, &mut self.slots, idx)
+        } else {
+            false
+        }
+    }
+
+    /// Promotes `digest` to MRU if present (returning `true`), or inserts it at MRU
+    /// (evicting the LRU tail in O(1) when full) and returns `false`.
+    /// When `capacity == 0`, deduplication is disabled and this always returns `false`.
+    pub fn insert_or_touch(&mut self, digest: [u8; 32]) -> bool {
+        if self.slab.capacity == 0 {
+            return false;
+        }
+        if let Some(&idx) = self.index.get(&digest) {
+            slab_lru_touch_front(&mut self.slab, &mut self.slots, idx);
+            return true;
+        }
+        if self.slab.needs_new_slot() && self.slots.len() == self.slab.len {
+            self.slots.push(LruSlabSlot::empty([0u8; 32]));
+        }
+        match slab_lru_insert_at_front(&mut self.slab, &mut self.slots, digest) {
+            SlabInsertOutcome::Disabled => false,
+            SlabInsertOutcome::InsertedAt { idx } => {
+                self.index.insert(digest, idx);
+                false
+            }
+            SlabInsertOutcome::EvictedTailAndInserted { idx, evicted_key } => {
+                self.index.remove(&evicted_key);
+                self.index.insert(digest, idx);
+                false
+            }
+        }
+    }
+
+    pub fn set_capacity(&mut self, new_capacity: usize) {
+        let clamped = slab_lru_clamped_capacity(new_capacity);
+        if clamped == self.slab.capacity {
+            return;
+        }
+        if clamped == 0 {
+            self.clear();
+            self.slab.capacity = 0;
+            return;
+        }
+        if clamped < self.slab.len {
+            let kept: Vec<[u8; 32]> = self.iter_mru().into_iter().take(clamped).collect();
+            let mut rebuilt = Self::new(clamped);
+            for d in kept.into_iter().rev() {
+                rebuilt.insert_or_touch(d);
+            }
+            *self = rebuilt;
+        } else {
+            self.slab.capacity = clamped;
+        }
+    }
+
+    /// Returns all cached digests in MRU-to-LRU order.
+    pub fn iter_mru(&self) -> Vec<[u8; 32]> {
+        let mut out = Vec::with_capacity(self.slab.len);
+        slab_lru_walk_mru(&self.slab, &self.slots, |d| out.push(d));
+        out
+    }
+
+    pub fn to_mru_hex(&self) -> Vec<String> {
+        self.iter_mru().into_iter().map(hex::encode).collect()
+    }
+
+    pub fn from_mru_hex_slice(capacity: usize, mru_hex: &[String]) -> Self {
+        let mut lru = Self::new(capacity);
+        let cap = lru.capacity();
+        if cap == 0 || mru_hex.is_empty() {
+            return lru;
+        }
+        let mut seen = HashMap::new();
+        let mut unique_mru = Vec::with_capacity(cap.min(mru_hex.len()));
+        for h in mru_hex {
+            if unique_mru.len() >= cap {
+                break;
+            }
+            if let Some(d) = decode_hex_32(h) {
+                if seen.insert(d, ()).is_none() {
+                    unique_mru.push(d);
+                }
+            }
+        }
+        for d in unique_mru.into_iter().rev() {
+            lru.insert_or_touch(d);
+        }
+        lru
+    }
+}
+
+fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let bytes = hex::decode(s).ok()?;
+    let arr: [u8; 32] = bytes.try_into().ok()?;
+    Some(arr)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalRecoveryReport {
@@ -94,6 +285,10 @@ fn default_persistent_max_exempt_uuid_bytes() -> u64 {
     44 * 1024
 }
 
+fn default_exempt_dedup_lru_capacity() -> usize {
+    DEFAULT_EXEMPT_DEDUP_LRU_CAP
+}
+
 /// Disk durability policy for WAL writes.
 ///
 /// - `RiskImmediate` (default): immediately calls `sync_data()` on every taint record,
@@ -139,6 +334,10 @@ pub struct BudgetPolicy {
     /// `(workload_id, destination)` before excess UUIDs/ULIDs count as full covert entropy.
     #[serde(default = "default_persistent_max_exempt_uuid_bytes")]
     pub persistent_max_exempt_uuid_bytes: u64,
+    /// Per-destination bounded O(1) LRU capacity for deduplicating repeated exempted artifacts
+    /// and UUID/ULID digests (`0..=4096`; `0` disables dedup).
+    #[serde(default = "default_exempt_dedup_lru_capacity")]
+    pub exempt_dedup_lru_capacity: usize,
     /// Whether to persist sliding-window fragments across restarts for split reconstruction.
     pub persist_window_fragments: bool,
     /// Automatic atomic WAL compaction threshold (`0` disables compaction).
@@ -161,6 +360,7 @@ impl Default for BudgetPolicy {
             persistent_max_exempt_artifact_bytes: default_persistent_max_exempt_artifact_bytes(),
             persistent_max_exempt_uuids: default_persistent_max_exempt_uuids(),
             persistent_max_exempt_uuid_bytes: default_persistent_max_exempt_uuid_bytes(),
+            exempt_dedup_lru_capacity: default_exempt_dedup_lru_capacity(),
             persist_window_fragments: true,
             max_wal_entries: default_max_wal_entries(),
             wal_sync_mode: WalSyncMode::RiskImmediate,
@@ -204,6 +404,8 @@ struct CompactedDestinationState {
     persistent_locked: bool,
     burst_events: Vec<(u64, u64)>,
     window: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exempt_dedup_lru_mru: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -226,11 +428,81 @@ enum WalOp {
         #[serde(default)]
         exempt_uuid_bytes: u64,
         fragments: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exempt_dedup_new_digests: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exempt_dedup_hit_digests: Vec<String>,
+    },
+    UnlockDestination {
+        key: String,
+        grant_id: String,
+        key_id: String,
+        reason: String,
+        unlocked_at_unix: u64,
+        grant_sha256: String,
+        prior_wal_head_hash: String,
     },
     CompactionSnapshot {
         tainted: Vec<TaintRecord>,
         destinations: BTreeMap<String, CompactedDestinationState>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        used_unlock_grant_ids: Vec<String>,
     },
+}
+
+/// Signed, single-use, WAL-head-bound administrative grant authorizing an audited unlock
+/// of a persistently locked `(workload_id, destination)` entry (Lv 71).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockDestinationGrantV1 {
+    pub schema_version: String,
+    pub grant_id: String,
+    pub workload_id: String,
+    pub destination: String,
+    pub wal_head_hash: String,
+    pub wal_seq: u64,
+    pub issued_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub reason: String,
+    pub key_id: String,
+    pub signature_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockDestinationReceipt {
+    pub schema_version: String,
+    pub grant_id: String,
+    pub key_id: String,
+    pub workload_id: String,
+    pub destination: String,
+    pub reason: String,
+    pub unlocked_at_unix: u64,
+    pub grant_sha256: String,
+    pub prior_wal_head_hash: String,
+    pub prior_wal_seq: u64,
+    pub new_wal_head_hash: String,
+    pub new_wal_seq: u64,
+    pub audit_ledger_path: String,
+    pub audit_entry_seq: u64,
+    pub audit_entry_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockAuditRecord {
+    pub schema_version: String,
+    pub seq: u64,
+    pub prev_hash: String,
+    pub entry_hash: String,
+    pub grant_id: String,
+    pub key_id: String,
+    pub workload_id: String,
+    pub destination: String,
+    pub reason: String,
+    pub unlocked_at_unix: u64,
+    pub grant_sha256: String,
+    pub prior_wal_head_hash: String,
+    pub prior_wal_seq: u64,
+    pub new_wal_head_hash: String,
+    pub new_wal_seq: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -256,9 +528,17 @@ struct DestinationState {
     burst_events: VecDeque<(u64, u64)>, // (timestamp_ms, entropy_bits)
     window: VecDeque<String>,
     window_bytes: usize,
+    exempt_dedup_lru: BoundedDigestLru,
 }
 
 impl DestinationState {
+    fn with_lru_capacity(cap: usize) -> Self {
+        Self {
+            exempt_dedup_lru: BoundedDigestLru::new(cap),
+            ..Self::default()
+        }
+    }
+
     fn push_fragment(&mut self, frag: String) {
         if frag.is_empty() || frag.len() > 512 {
             return;
@@ -312,8 +592,12 @@ pub struct PersistentStateStore {
     compaction_count: u64,
     tainted_hashes: BTreeMap<String, TaintRecord>,
     destinations: BTreeMap<String, DestinationState>,
+    used_unlock_grant_ids: BTreeSet<String>,
     wal_file: File,
+    #[cfg(unix)]
+    wal_lock: Option<File>,
     needs_leading_newline: bool,
+    handed_off: bool,
 }
 
 struct RawWalLine<'a> {
@@ -432,6 +716,73 @@ fn read_wal_bytes_no_follow_bounded(wal_path: &Path, max_bytes: u64) -> Result<O
         ));
     }
     Ok(Some(raw))
+}
+
+#[cfg(unix)]
+fn acquire_wal_lock(state_dir: &Path) -> Result<File> {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let lock_path = state_dir.join(".veil-proxy-wal.lock");
+    let existed = match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(anyhow!(
+                    "refusing symlink or non-regular WAL lock file {}",
+                    lock_path.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(&lock_path)
+        .with_context(|| format!("open WAL lock file {}", lock_path.display()))?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(anyhow!(
+            "refusing non-regular WAL lock file {}",
+            lock_path.display()
+        ));
+    }
+    if !existed || (fmeta.permissions().mode() & 0o777) != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
+                if Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "WAL lock {} is held by another active veil-proxy process (fail-closed)",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                return Err(err).with_context(|| {
+                    format!("acquire exclusive flock on {}", lock_path.display())
+                });
+            }
+        }
+    }
 }
 
 fn open_wal_append(wal_path: &Path) -> Result<File> {
@@ -571,6 +922,8 @@ impl PersistentStateStore {
         allow_tail_recovery: bool,
     ) -> Result<(Self, WalRecoveryReport)> {
         ensure_safe_state_dir(state_dir)?;
+        #[cfg(unix)]
+        let wal_lock = Some(acquire_wal_lock(state_dir)?);
         let wal_path = state_dir.join("veil-proxy-state.wal.jsonl");
 
         let mut seq = 0u64;
@@ -578,6 +931,7 @@ impl PersistentStateStore {
         let mut entries_since_compact = 0usize;
         let mut tainted_hashes = BTreeMap::new();
         let mut destinations: BTreeMap<String, DestinationState> = BTreeMap::new();
+        let mut used_unlock_grant_ids: BTreeSet<String> = BTreeSet::new();
         let mut tail_corrupted = false;
         let mut truncated_tail_bytes = 0usize;
         let mut quarantine_sha256: Option<String> = None;
@@ -659,7 +1013,13 @@ impl PersistentStateStore {
                         entry.seq
                     ));
                 }
-                apply_op(&mut tainted_hashes, &mut destinations, &entry.op, &policy);
+                apply_op(
+                    &mut tainted_hashes,
+                    &mut destinations,
+                    &mut used_unlock_grant_ids,
+                    &entry.op,
+                    &policy,
+                );
                 seq = entry.seq;
                 head_hash = entry.entry_hash;
                 entries_since_compact += 1;
@@ -694,8 +1054,12 @@ impl PersistentStateStore {
                 compaction_count: 0,
                 tainted_hashes,
                 destinations,
+                used_unlock_grant_ids,
                 wal_file,
+                #[cfg(unix)]
+                wal_lock,
                 needs_leading_newline,
+                handed_off: false,
             },
             report,
         ))
@@ -756,10 +1120,24 @@ impl PersistentStateStore {
         Ok(())
     }
 
+    /// Release the advisory exclusive WAL flock after draining connections and calling
+    /// `flush_and_sync()` immediately before handing off the listening FD to a replacement process.
+    /// Latches `handed_off = true` on all platforms so any subsequent WAL mutation fails closed.
+    pub fn release_lock_for_handoff(&mut self) {
+        self.handed_off = true;
+        #[cfg(unix)]
+        {
+            self.wal_lock.take();
+        }
+    }
+
     /// Atomically compact the hash-chained WAL into a single `CompactionSnapshot` entry
     /// preserving `seq`, `head_hash` chain continuity, all taint digests, and all destination
     /// budgets/locks/sliding windows.
     pub fn compact(&mut self) -> Result<()> {
+        if self.handed_off {
+            return Err(anyhow!("WAL store handed off to successor"));
+        }
         let next_seq = wal_next_seq(self.seq).ok_or_else(|| anyhow!("WAL sequence overflow"))?;
         let destinations: BTreeMap<String, CompactedDestinationState> = self
             .destinations
@@ -780,6 +1158,7 @@ impl PersistentStateStore {
                         persistent_locked: d.persistent_locked,
                         burst_events: d.burst_events.iter().copied().collect(),
                         window: d.window.iter().cloned().collect(),
+                        exempt_dedup_lru_mru: d.exempt_dedup_lru.to_mru_hex(),
                     },
                 )
             })
@@ -787,6 +1166,7 @@ impl PersistentStateStore {
         let op = WalOp::CompactionSnapshot {
             tainted: self.tainted_hashes.values().cloned().collect(),
             destinations,
+            used_unlock_grant_ids: self.used_unlock_grant_ids.iter().cloned().collect(),
         };
         let entry_hash = compute_wal_hash(next_seq, &self.head_hash, &op)?;
         let entry = WalEntry {
@@ -863,6 +1243,39 @@ impl PersistentStateStore {
             .get(&key)
             .map(|d| d.window.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns a read-only clone of the destination's bounded digest LRU cache when dedup is
+    /// enabled and non-empty (`None` when `exempt_dedup_lru_capacity == 0` or empty).
+    pub fn exempt_dedup_lru_for(
+        &self,
+        workload_id: &str,
+        destination: &str,
+    ) -> Option<BoundedDigestLru> {
+        if self.policy.exempt_dedup_lru_capacity == 0 {
+            return None;
+        }
+        let key = dest_key(workload_id, destination);
+        self.destinations
+            .get(&key)
+            .filter(|d| !d.exempt_dedup_lru.is_empty())
+            .map(|d| d.exempt_dedup_lru.clone())
+    }
+
+    pub fn exempt_dedup_lru_len(&self, workload_id: &str, destination: &str) -> usize {
+        let key = dest_key(workload_id, destination);
+        self.destinations
+            .get(&key)
+            .map(|d| d.exempt_dedup_lru.len())
+            .unwrap_or(0)
+    }
+
+    pub fn used_unlock_grant_count(&self) -> usize {
+        self.used_unlock_grant_ids.len()
+    }
+
+    pub fn is_unlock_grant_used(&self, grant_id: &str) -> bool {
+        self.used_unlock_grant_ids.contains(grant_id)
     }
 
     /// Returns remaining cross-session persistent artifact exemption slots `(count, bytes)`
@@ -995,72 +1408,218 @@ impl PersistentStateStore {
         exempt_uuid_bytes: u64,
         fragments: &[String],
     ) -> Result<(Result<(), String>, BudgetSnapshot)> {
+        self.evaluate_and_charge_budget_with_dedup(
+            workload_id,
+            destination,
+            now_ms,
+            raw_bytes,
+            high_entropy_bytes,
+            high_entropy_bits,
+            exempt_artifacts,
+            exempt_artifact_bytes,
+            exempt_uuids,
+            exempt_uuid_bytes,
+            fragments,
+            &[],
+            &[],
+        )
+    }
+
+    /// Check and charge covert entropy/chunks, exempted artifact/UUID quotas, and bounded
+    /// digest-LRU deduplication updates (preserving MRU order and newly exempted digests in WAL).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_and_charge_budget_with_dedup(
+        &mut self,
+        workload_id: &str,
+        destination: &str,
+        now_ms: u64,
+        raw_bytes: u64,
+        high_entropy_bytes: u64,
+        high_entropy_bits: u64,
+        exempt_artifacts: u64,
+        exempt_artifact_bytes: u64,
+        exempt_uuids: u64,
+        exempt_uuid_bytes: u64,
+        fragments: &[String],
+        newly_exempt_digests: &[[u8; 32]],
+        dedup_hit_digests: &[[u8; 32]],
+    ) -> Result<(Result<(), String>, BudgetSnapshot)> {
+        if self.handed_off {
+            return Err(anyhow!("WAL store handed off to successor"));
+        }
         let key = dest_key(workload_id, destination);
         let chunk_count = if high_entropy_bytes > 0 {
             fragments.len().min(4) as u64
         } else {
             0
         };
+        let lru_cap = self.policy.exempt_dedup_lru_capacity;
 
-        let (violation, next_snapshot) = {
-            let st = self.destinations.entry(key.clone()).or_default();
+        let (
+            violation,
+            next_snapshot,
+            effective_he_bytes,
+            effective_he_bits,
+            effective_exempt_artifacts,
+            effective_exempt_artifact_bytes,
+            effective_exempt_uuids,
+            effective_exempt_uuid_bytes,
+            persist_new_digests,
+            persist_hit_digests,
+        ) = {
+            let st = self
+                .destinations
+                .entry(key.clone())
+                .or_insert_with(|| DestinationState::with_lru_capacity(lru_cap));
+            let was_locked = st.persistent_locked;
+
+            // R1-02: Re-check persistent artifact/UUID exemption quotas under the store mutex so
+            // concurrent requests racing past pre-lock remaining budget checks NEVER exceed caps.
+            let cand_p_artifacts = st
+                .persistent_exempt_artifacts
+                .saturating_add(exempt_artifacts);
+            let cand_p_artifact_bytes = st
+                .persistent_exempt_artifact_bytes
+                .saturating_add(exempt_artifact_bytes);
+            let cand_p_uuids = st.persistent_exempt_uuids.saturating_add(exempt_uuids);
+            let cand_p_uuid_bytes = st
+                .persistent_exempt_uuid_bytes
+                .saturating_add(exempt_uuid_bytes);
+
+            let exempt_quota_overflow = (exempt_artifacts > 0
+                && cand_p_artifacts > self.policy.persistent_max_exempt_artifacts)
+                || (exempt_artifact_bytes > 0
+                    && cand_p_artifact_bytes > self.policy.persistent_max_exempt_artifact_bytes)
+                || (exempt_uuids > 0 && cand_p_uuids > self.policy.persistent_max_exempt_uuids)
+                || (exempt_uuid_bytes > 0
+                    && cand_p_uuid_bytes > self.policy.persistent_max_exempt_uuid_bytes);
+
+            let (
+                eff_he_bytes,
+                eff_he_bits,
+                eff_exempt_artifacts,
+                eff_exempt_artifact_bytes,
+                eff_exempt_uuids,
+                eff_exempt_uuid_bytes,
+            ) = if exempt_quota_overflow && !was_locked {
+                // Fail closed: convert concurrent exemption overflow into covert entropy exhaustion
+                // sufficient to trip `persistent_locked` both now and across WAL replay, while
+                // never incrementing `persistent_exempt_*` above policy caps.
+                let overflow_bytes = exempt_artifact_bytes
+                    .saturating_add(exempt_uuid_bytes)
+                    .max(1);
+                let min_bytes_to_lock = self
+                    .policy
+                    .persistent_max_entropy_bytes
+                    .saturating_add(1)
+                    .saturating_sub(st.persistent_entropy_bytes);
+                let charged_bytes = high_entropy_bytes
+                    .saturating_add(overflow_bytes)
+                    .max(min_bytes_to_lock)
+                    .max(1);
+                let min_bits_to_lock = self
+                    .policy
+                    .persistent_max_entropy_bits
+                    .saturating_add(1)
+                    .saturating_sub(st.persistent_entropy_bits);
+                let charged_bits = high_entropy_bits
+                    .saturating_add(overflow_bytes.saturating_mul(4))
+                    .max(min_bits_to_lock)
+                    .max(1);
+                (charged_bytes, charged_bits, 0, 0, 0, 0)
+            } else if was_locked {
+                (high_entropy_bytes, high_entropy_bits, 0, 0, 0, 0)
+            } else {
+                (
+                    high_entropy_bytes,
+                    high_entropy_bits,
+                    exempt_artifacts,
+                    exempt_artifact_bytes,
+                    exempt_uuids,
+                    exempt_uuid_bytes,
+                )
+            };
+
             let cur_burst = st.burst_bits_at(now_ms, self.policy.burst_window_ms);
-            let next_burst = cur_burst.saturating_add(high_entropy_bits);
-            let next_p_bytes = st
-                .persistent_entropy_bytes
-                .saturating_add(high_entropy_bytes);
-            let next_p_bits = st.persistent_entropy_bits.saturating_add(high_entropy_bits);
+            let next_burst = cur_burst.saturating_add(eff_he_bits);
+            let next_p_bytes = st.persistent_entropy_bytes.saturating_add(eff_he_bytes);
+            let next_p_bits = st.persistent_entropy_bits.saturating_add(eff_he_bits);
             let next_p_chunks = st.persistent_chunks.saturating_add(chunk_count);
 
             let lock_step = wal_step_persistent_lock(
                 st.persistent_locked,
-                high_entropy_bytes,
+                eff_he_bytes,
                 next_p_bytes,
                 self.policy.persistent_max_entropy_bytes,
-                high_entropy_bits,
+                eff_he_bits,
                 next_p_bits,
                 self.policy.persistent_max_entropy_bits,
                 chunk_count,
                 next_p_chunks,
                 self.policy.persistent_max_chunks,
             );
-            st.persistent_locked = lock_step.next_locked;
+            st.persistent_locked = lock_step.next_locked || exempt_quota_overflow;
 
-            let violation = match lock_step.violation {
-                WalPersistentViolation::AlreadyLocked => {
-                    Some("persistent_budget_locked_after_exhaustion".to_string())
+            let violation = if was_locked {
+                Some("persistent_budget_locked_after_exhaustion".to_string())
+            } else if exempt_quota_overflow {
+                Some("persistent_exempt_quota_exceeded_concurrent".to_string())
+            } else {
+                match lock_step.violation {
+                    WalPersistentViolation::AlreadyLocked => {
+                        Some("persistent_budget_locked_after_exhaustion".to_string())
+                    }
+                    _ if eff_he_bits > 0 && next_burst > self.policy.burst_max_entropy_bits => {
+                        Some(format!(
+                            "burst_entropy_budget_exceeded:{next_burst}>{}",
+                            self.policy.burst_max_entropy_bits
+                        ))
+                    }
+                    WalPersistentViolation::EntropyBytesExceeded => Some(format!(
+                        "persistent_entropy_bytes_exceeded:{next_p_bytes}>{}",
+                        self.policy.persistent_max_entropy_bytes
+                    )),
+                    WalPersistentViolation::EntropyBitsExceeded => Some(format!(
+                        "persistent_entropy_bits_exceeded:{next_p_bits}>{}",
+                        self.policy.persistent_max_entropy_bits
+                    )),
+                    WalPersistentViolation::ChunkQuotaExceeded => Some(format!(
+                        "persistent_chunk_quota_exceeded:{next_p_chunks}>{}",
+                        self.policy.persistent_max_chunks
+                    )),
+                    WalPersistentViolation::None => None,
                 }
-                _ if high_entropy_bits > 0 && next_burst > self.policy.burst_max_entropy_bits => {
-                    Some(format!(
-                        "burst_entropy_budget_exceeded:{next_burst}>{}",
-                        self.policy.burst_max_entropy_bits
-                    ))
-                }
-                WalPersistentViolation::EntropyBytesExceeded => Some(format!(
-                    "persistent_entropy_bytes_exceeded:{next_p_bytes}>{}",
-                    self.policy.persistent_max_entropy_bytes
-                )),
-                WalPersistentViolation::EntropyBitsExceeded => Some(format!(
-                    "persistent_entropy_bits_exceeded:{next_p_bits}>{}",
-                    self.policy.persistent_max_entropy_bits
-                )),
-                WalPersistentViolation::ChunkQuotaExceeded => Some(format!(
-                    "persistent_chunk_quota_exceeded:{next_p_chunks}>{}",
-                    self.policy.persistent_max_chunks
-                )),
-                WalPersistentViolation::None => None,
             };
 
             let next_p_artifacts = st
                 .persistent_exempt_artifacts
-                .saturating_add(exempt_artifacts);
+                .saturating_add(eff_exempt_artifacts);
             let next_p_artifact_bytes = st
                 .persistent_exempt_artifact_bytes
-                .saturating_add(exempt_artifact_bytes);
-            let next_p_uuids = st.persistent_exempt_uuids.saturating_add(exempt_uuids);
+                .saturating_add(eff_exempt_artifact_bytes);
+            let next_p_uuids = st.persistent_exempt_uuids.saturating_add(eff_exempt_uuids);
             let next_p_uuid_bytes = st
                 .persistent_exempt_uuid_bytes
-                .saturating_add(exempt_uuid_bytes);
+                .saturating_add(eff_exempt_uuid_bytes);
+
+            // R1-03: Gate WAL digest persistence & LRU mutation strictly on `violation.is_none()`
+            // so burst-denied HTTP 429 requests and locked/overflow requests NEVER mutate the LRU.
+            let (new_hex, hit_hex) = if lru_cap == 0 || violation.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                let new_h: Vec<String> = newly_exempt_digests.iter().map(hex::encode).collect();
+                // Omit pure no-op single MRU-head touch from WAL to keep repeated identical
+                // hits compact while preserving exact MRU order on every order-changing touch.
+                let noop_head_hit = new_h.is_empty()
+                    && dedup_hit_digests.len() == 1
+                    && st.exempt_dedup_lru.is_mru_head(&dedup_hit_digests[0]);
+                let hit_h = if noop_head_hit {
+                    Vec::new()
+                } else {
+                    dedup_hit_digests.iter().map(hex::encode).collect()
+                };
+                (new_h, hit_h)
+            };
 
             let snap = BudgetSnapshot {
                 total_requests: st.total_requests + 1,
@@ -1074,7 +1633,18 @@ impl PersistentStateStore {
                 persistent_exempt_uuids: next_p_uuids,
                 persistent_exempt_uuid_bytes: next_p_uuid_bytes,
             };
-            (violation, snap)
+            (
+                violation,
+                snap,
+                eff_he_bytes,
+                eff_he_bits,
+                eff_exempt_artifacts,
+                eff_exempt_artifact_bytes,
+                eff_exempt_uuids,
+                eff_exempt_uuid_bytes,
+                new_hex,
+                hit_hex,
+            )
         };
 
         // Persist egress accounting & sliding window fragments on every attempt
@@ -1088,14 +1658,16 @@ impl PersistentStateStore {
             key: key.clone(),
             timestamp_ms: now_ms,
             raw_bytes,
-            high_entropy_bytes,
-            high_entropy_bits,
+            high_entropy_bytes: effective_he_bytes,
+            high_entropy_bits: effective_he_bits,
             chunk_count,
-            exempt_artifacts,
-            exempt_artifact_bytes,
-            exempt_uuids,
-            exempt_uuid_bytes,
+            exempt_artifacts: effective_exempt_artifacts,
+            exempt_artifact_bytes: effective_exempt_artifact_bytes,
+            exempt_uuids: effective_exempt_uuids,
+            exempt_uuid_bytes: effective_exempt_uuid_bytes,
             fragments: persisted_frags,
+            exempt_dedup_new_digests: persist_new_digests,
+            exempt_dedup_hit_digests: persist_hit_digests,
         };
         self.append_op(op)?;
 
@@ -1103,6 +1675,142 @@ impl PersistentStateStore {
             Some(reason) => Ok((Err(reason), next_snapshot)),
             None => Ok((Ok(()), next_snapshot)),
         }
+    }
+
+    /// Execute an Ed25519-signed, single-use, WAL-head-bound audited destination unlock (Lv 71).
+    ///
+    /// Strictly fail-closed: validates grant syntax, optional public-key `key_id` cross-check,
+    /// Ed25519 signature, TTL (`1..=900s`), validity window, `(workload_id, destination)` target,
+    /// current WAL `head_hash` & `seq`, single-use `grant_id` anti-replay, and current lock status
+    /// via `veil_formal_model::authorize_unlock_destination`. Commits the hash-chained audit record
+    /// (`sync_data()`) FIRST, and ONLY THEN commits `WalOp::UnlockDestination` to the WAL so any
+    /// audit ledger write/symlink/permission failure leaves the destination LOCKED (`R1-08`).
+    pub fn unlock_destination(
+        &mut self,
+        grant: &UnlockDestinationGrantV1,
+        public_key_bytes: &[u8],
+        expected_key_id: Option<&str>,
+        now_unix: u64,
+        audit_ledger_path: Option<&Path>,
+    ) -> Result<UnlockDestinationReceipt> {
+        if self.handed_off {
+            return Err(anyhow!("WAL store handed off to successor"));
+        }
+        if let Some(expected) = expected_key_id {
+            if grant.key_id != expected {
+                return Err(anyhow!(
+                    "unlock_destination rejected (fail-closed): grant key_id `{}` does not match public key file key_id `{expected}`",
+                    grant.key_id
+                ));
+            }
+        }
+        let format_valid = grant.validate_fields().is_ok();
+        let sig_valid = grant.verify_signature(public_key_bytes);
+        let key = dest_key(&grant.workload_id, &grant.destination);
+        let target_matches = validate_target_workload_id(&grant.workload_id).is_ok()
+            && !grant.destination.is_empty()
+            && self.destinations.contains_key(&key);
+        let currently_locked = self
+            .destinations
+            .get(&key)
+            .map(|d| d.persistent_locked)
+            .unwrap_or(false);
+        let head_hash_matches = grant.wal_head_hash == self.head_hash;
+        let wal_seq_matches = grant.wal_seq == self.seq;
+        let grant_already_used = self.used_unlock_grant_ids.contains(&grant.grant_id);
+
+        let auth = authorize_unlock_destination(UnlockAuthInput {
+            sig_valid,
+            format_valid,
+            issued_at_unix: grant.issued_at_unix,
+            expires_at_unix: grant.expires_at_unix,
+            now_unix,
+            target_matches,
+            head_hash_matches,
+            wal_seq_matches,
+            grant_already_used,
+            currently_locked,
+        });
+        if !auth.authorized {
+            return Err(anyhow!(
+                "unlock_destination rejected (fail-closed): {:?}",
+                auth.error
+            ));
+        }
+
+        let ledger_path = audit_ledger_path.map(Path::to_path_buf).unwrap_or_else(|| {
+            self.wal_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("unlock-audit.jsonl")
+        });
+        // Validate audit ledger path, existing hash chain, and trailing newline BEFORE mutating WAL.
+        let (prev_audit_seq, prev_audit_hash, audit_needs_leading_newline) =
+            inspect_unlock_audit_ledger_tail(&ledger_path)?;
+
+        let prior_wal_head_hash = self.head_hash.clone();
+        let prior_wal_seq = self.seq;
+        let grant_sha256 = sha256_hex(&serde_json::to_vec(grant)?);
+        let op = WalOp::UnlockDestination {
+            key,
+            grant_id: grant.grant_id.clone(),
+            key_id: grant.key_id.clone(),
+            reason: grant.reason.clone(),
+            unlocked_at_unix: now_unix,
+            grant_sha256: grant_sha256.clone(),
+            prior_wal_head_hash: prior_wal_head_hash.clone(),
+        };
+
+        // Deterministically pre-compute the exact post-unlock WAL seq & entry hash so the durable
+        // audit record can be written and synced FIRST (`R1-08` audit-before-unlock atomicity).
+        let new_wal_seq = wal_next_seq(self.seq).ok_or_else(|| anyhow!("WAL sequence overflow"))?;
+        let new_wal_head_hash = compute_wal_hash(new_wal_seq, &self.head_hash, &op)?;
+        let audit_seq = prev_audit_seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("unlock audit ledger sequence overflow"))?;
+        let mut audit_rec = UnlockAuditRecord {
+            schema_version: UNLOCK_AUDIT_SCHEMA_VERSION.to_string(),
+            seq: audit_seq,
+            prev_hash: prev_audit_hash,
+            entry_hash: String::new(),
+            grant_id: grant.grant_id.clone(),
+            key_id: grant.key_id.clone(),
+            workload_id: grant.workload_id.clone(),
+            destination: grant.destination.clone(),
+            reason: grant.reason.clone(),
+            unlocked_at_unix: now_unix,
+            grant_sha256: grant_sha256.clone(),
+            prior_wal_head_hash: prior_wal_head_hash.clone(),
+            prior_wal_seq,
+            new_wal_head_hash: new_wal_head_hash.clone(),
+            new_wal_seq,
+        };
+        audit_rec.entry_hash = compute_unlock_audit_hash(&audit_rec);
+
+        // Commit audit record durably FIRST; if opening/writing/syncing fails, return Err and
+        // leave the WAL untouched and the destination LOCKED.
+        append_unlock_audit_record(&ledger_path, &audit_rec, audit_needs_leading_newline)?;
+
+        // ONLY AFTER durable audit commit succeeds, append `WalOp::UnlockDestination` to the WAL.
+        self.append_op(op)?;
+
+        Ok(UnlockDestinationReceipt {
+            schema_version: UNLOCK_AUDIT_SCHEMA_VERSION.to_string(),
+            grant_id: grant.grant_id.clone(),
+            key_id: grant.key_id.clone(),
+            workload_id: grant.workload_id.clone(),
+            destination: grant.destination.clone(),
+            reason: grant.reason.clone(),
+            unlocked_at_unix: now_unix,
+            grant_sha256,
+            prior_wal_head_hash,
+            prior_wal_seq,
+            new_wal_head_hash,
+            new_wal_seq,
+            audit_ledger_path: ledger_path.display().to_string(),
+            audit_entry_seq: audit_rec.seq,
+            audit_entry_hash: audit_rec.entry_hash,
+        })
     }
 
     pub fn snapshot(
@@ -1113,13 +1821,17 @@ impl PersistentStateStore {
     ) -> BudgetSnapshot {
         let key = dest_key(workload_id, destination);
         let burst_ms = self.policy.burst_window_ms;
+        let lru_cap = self.policy.exempt_dedup_lru_capacity;
         self.destinations
             .entry(key)
-            .or_default()
+            .or_insert_with(|| DestinationState::with_lru_capacity(lru_cap))
             .snapshot(now_ms, burst_ms)
     }
 
     fn append_op(&mut self, op: WalOp) -> Result<()> {
+        if self.handed_off {
+            return Err(anyhow!("WAL store handed off to successor"));
+        }
         let next_seq = wal_next_seq(self.seq).ok_or_else(|| anyhow!("WAL sequence overflow"))?;
         let entry_hash = compute_wal_hash(next_seq, &self.head_hash, &op)?;
         let entry = WalEntry {
@@ -1141,7 +1853,9 @@ impl PersistentStateStore {
         let must_sync_disk = match self.policy.wal_sync_mode {
             WalSyncMode::Strict => true,
             WalSyncMode::RiskImmediate => match &op {
-                WalOp::RecordTaint(_) | WalOp::CompactionSnapshot { .. } => true,
+                WalOp::RecordTaint(_)
+                | WalOp::CompactionSnapshot { .. }
+                | WalOp::UnlockDestination { .. } => true,
                 WalOp::RecordEgress {
                     high_entropy_bytes,
                     high_entropy_bits,
@@ -1150,6 +1864,7 @@ impl PersistentStateStore {
                     exempt_artifact_bytes,
                     exempt_uuids,
                     exempt_uuid_bytes,
+                    exempt_dedup_new_digests,
                     ..
                 } => {
                     *high_entropy_bytes > 0
@@ -1159,6 +1874,7 @@ impl PersistentStateStore {
                         || *exempt_artifact_bytes > 0
                         || *exempt_uuids > 0
                         || *exempt_uuid_bytes > 0
+                        || !exempt_dedup_new_digests.is_empty()
                         || next_seq.is_multiple_of(64)
                 }
             },
@@ -1170,6 +1886,7 @@ impl PersistentStateStore {
         apply_op(
             &mut self.tainted_hashes,
             &mut self.destinations,
+            &mut self.used_unlock_grant_ids,
             &op,
             &self.policy,
         );
@@ -1187,14 +1904,17 @@ impl PersistentStateStore {
 
 impl Drop for PersistentStateStore {
     fn drop(&mut self) {
-        let _ = self.wal_file.flush();
-        let _ = self.wal_file.sync_data();
+        if !self.handed_off {
+            let _ = self.wal_file.flush();
+            let _ = self.wal_file.sync_data();
+        }
     }
 }
 
 fn apply_op(
     tainted: &mut BTreeMap<String, TaintRecord>,
     dests: &mut BTreeMap<String, DestinationState>,
+    used_unlock_grant_ids: &mut BTreeSet<String>,
     op: &WalOp,
     policy: &BudgetPolicy,
 ) {
@@ -1202,10 +1922,15 @@ fn apply_op(
         WalOp::CompactionSnapshot {
             tainted: t_list,
             destinations: d_map,
+            used_unlock_grant_ids: used_ids,
         } => {
             tainted.clear();
             for rec in t_list {
                 tainted.insert(rec.content_sha256.clone(), rec.clone());
+            }
+            used_unlock_grant_ids.clear();
+            for id in used_ids {
+                used_unlock_grant_ids.insert(id.clone());
             }
             dests.clear();
             for (k, c) in d_map {
@@ -1235,6 +1960,10 @@ fn apply_op(
                     burst_events: c.burst_events.iter().copied().collect(),
                     window: VecDeque::new(),
                     window_bytes: 0,
+                    exempt_dedup_lru: BoundedDigestLru::from_mru_hex_slice(
+                        policy.exempt_dedup_lru_capacity,
+                        &c.exempt_dedup_lru_mru,
+                    ),
                 };
                 for frag in &c.window {
                     st.push_fragment(frag.clone());
@@ -1244,6 +1973,21 @@ fn apply_op(
         }
         WalOp::RecordTaint(rec) => {
             tainted.insert(rec.content_sha256.clone(), rec.clone());
+        }
+        WalOp::UnlockDestination { key, grant_id, .. } => {
+            used_unlock_grant_ids.insert(grant_id.clone());
+            if let Some(st) = dests.get_mut(key) {
+                st.persistent_locked = false;
+                st.persistent_entropy_bytes = 0;
+                st.persistent_entropy_bits = 0;
+                st.persistent_chunks = 0;
+                st.persistent_exempt_artifacts = 0;
+                st.persistent_exempt_artifact_bytes = 0;
+                st.persistent_exempt_uuids = 0;
+                st.persistent_exempt_uuid_bytes = 0;
+                st.burst_events.clear();
+                st.exempt_dedup_lru.clear();
+            }
         }
         WalOp::RecordEgress {
             key,
@@ -1257,8 +2001,14 @@ fn apply_op(
             exempt_uuids,
             exempt_uuid_bytes,
             fragments,
+            exempt_dedup_new_digests,
+            exempt_dedup_hit_digests,
         } => {
-            let st = dests.entry(key.clone()).or_default();
+            let st = dests.entry(key.clone()).or_insert_with(|| {
+                DestinationState::with_lru_capacity(policy.exempt_dedup_lru_capacity)
+            });
+            st.exempt_dedup_lru
+                .set_capacity(policy.exempt_dedup_lru_capacity);
             st.total_requests += 1;
             st.total_bytes = st.total_bytes.saturating_add(*raw_bytes);
             st.persistent_entropy_bytes = st
@@ -1291,6 +2041,18 @@ fn apply_op(
                 policy.persistent_max_chunks,
             );
             st.persistent_locked = lock_step.next_locked;
+            if !st.persistent_locked && policy.exempt_dedup_lru_capacity > 0 {
+                for h in exempt_dedup_hit_digests {
+                    if let Some(d) = decode_hex_32(h) {
+                        st.exempt_dedup_lru.touch(&d);
+                    }
+                }
+                for h in exempt_dedup_new_digests {
+                    if let Some(d) = decode_hex_32(h) {
+                        st.exempt_dedup_lru.insert_or_touch(d);
+                    }
+                }
+            }
             if *high_entropy_bits > 0 {
                 let bucket_ms = (*timestamp_ms / 1_000) * 1_000;
                 if let Some(last) = st.burst_events.back_mut() {
@@ -1308,6 +2070,550 @@ fn apply_op(
             }
         }
     }
+}
+
+fn is_valid_safe_id(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_target_field(s: &str, max_len: usize) -> bool {
+    !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+/// Validates a `workload_id` used in `dest_key = "{workload_id}::{destination}"`.
+/// Strictly rejects any `':'` inside `workload_id` so `dest_key` is strictly injective
+/// (e.g. `("foo:", "bar")` cannot collide with `("foo", ":bar")`) while preserving IPv6
+/// `[::1]` destinations (`R1-08`, `R2A-01`).
+pub fn validate_target_workload_id(workload_id: &str) -> Result<()> {
+    if !is_valid_target_field(workload_id, 128) || workload_id.contains(':') {
+        return Err(anyhow!(
+            "invalid workload_id (must be 1..=128 printable non-whitespace ASCII chars and must not contain `:`)"
+        ));
+    }
+    Ok(())
+}
+
+fn is_lower_hex_exact(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_unlock_reason(reason: &str) -> bool {
+    if !(8..=200).contains(&reason.len()) {
+        return false;
+    }
+    if !reason.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return false;
+    }
+    let lc = reason.to_ascii_lowercase();
+    const FORBIDDEN_PATH_SUBSTRS: &[&str] = &[
+        "/users/",
+        "/home/",
+        "/etc/",
+        "/var/",
+        "/tmp/",
+        "/library/",
+        "/private/",
+        "c:\\",
+        "\\\\",
+        "~/",
+    ];
+    if FORBIDDEN_PATH_SUBSTRS.iter().any(|p| lc.contains(p)) {
+        return false;
+    }
+    const FORBIDDEN_SECRET_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "sk-",
+        "sk_",
+        "pk_live_",
+        "pk_test_",
+        "AKIA",
+        "ASIA",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "AIza",
+        "eyJ",
+        "npm_",
+        "pypi-",
+        "hf_",
+        "glpat-",
+        "VEIL_",
+        "SG.",
+    ];
+    if FORBIDDEN_SECRET_PREFIXES.iter().any(|p| reason.contains(p)) {
+        return false;
+    }
+    if lc.contains("private key") || lc.contains("begin rsa") || lc.contains("begin openssh") {
+        return false;
+    }
+    true
+}
+
+impl UnlockDestinationGrantV1 {
+    pub fn canonical_signing_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(UNLOCK_GRANT_SIGNING_DOMAIN);
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, &self.schema_version);
+        push_str(&mut buf, &self.grant_id);
+        push_str(&mut buf, &self.workload_id);
+        push_str(&mut buf, &self.destination);
+        push_str(&mut buf, &self.wal_head_hash);
+        buf.extend_from_slice(&self.wal_seq.to_be_bytes());
+        buf.extend_from_slice(&self.issued_at_unix.to_be_bytes());
+        buf.extend_from_slice(&self.expires_at_unix.to_be_bytes());
+        push_str(&mut buf, &self.reason);
+        push_str(&mut buf, &self.key_id);
+        buf
+    }
+
+    pub fn validate_fields(&self) -> Result<()> {
+        if self.schema_version != UNLOCK_GRANT_SCHEMA_VERSION {
+            return Err(anyhow!(
+                "unsupported unlock grant schema_version `{}`",
+                self.schema_version
+            ));
+        }
+        if !is_valid_safe_id(&self.grant_id, 64) {
+            return Err(anyhow!(
+                "invalid grant_id (must be 1..=64 ASCII [A-Za-z0-9._-] without `..`)"
+            ));
+        }
+        if !is_valid_safe_id(&self.key_id, 64) {
+            return Err(anyhow!(
+                "invalid key_id (must be 1..=64 ASCII [A-Za-z0-9._-] without `..`)"
+            ));
+        }
+        validate_target_workload_id(&self.workload_id)?;
+        if !is_valid_target_field(&self.destination, 256) {
+            return Err(anyhow!("invalid destination"));
+        }
+        if !is_lower_hex_exact(&self.wal_head_hash, 64) {
+            return Err(anyhow!("wal_head_hash must be 64 lowercase hex characters"));
+        }
+        if self.expires_at_unix <= self.issued_at_unix {
+            return Err(anyhow!("expires_at_unix must be > issued_at_unix"));
+        }
+        let ttl = self.expires_at_unix - self.issued_at_unix;
+        if ttl == 0 || ttl > MAX_UNLOCK_GRANT_TTL_SECS {
+            return Err(anyhow!(
+                "grant TTL {ttl}s out of allowed range 1..={MAX_UNLOCK_GRANT_TTL_SECS}s"
+            ));
+        }
+        if !is_valid_unlock_reason(&self.reason) {
+            return Err(anyhow!(
+                "reason must be 8..=200 printable ASCII characters with no host paths or secret tokens"
+            ));
+        }
+        if !is_lower_hex_exact(&self.signature_hex, 128) {
+            return Err(anyhow!(
+                "signature_hex must be 128 lowercase hex characters"
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_new(
+        grant_id: String,
+        workload_id: String,
+        destination: String,
+        wal_head_hash: String,
+        wal_seq: u64,
+        issued_at_unix: u64,
+        ttl_secs: u64,
+        reason: String,
+        key_id: String,
+        keypair: &Ed25519KeyPair,
+    ) -> Result<Self> {
+        if ttl_secs == 0 || ttl_secs > MAX_UNLOCK_GRANT_TTL_SECS {
+            return Err(anyhow!(
+                "ttl_secs must be in 1..={MAX_UNLOCK_GRANT_TTL_SECS} (got {ttl_secs})"
+            ));
+        }
+        let expires_at_unix = issued_at_unix
+            .checked_add(ttl_secs)
+            .ok_or_else(|| anyhow!("expires_at_unix overflow"))?;
+        let mut grant = Self {
+            schema_version: UNLOCK_GRANT_SCHEMA_VERSION.to_string(),
+            grant_id,
+            workload_id,
+            destination,
+            wal_head_hash,
+            wal_seq,
+            issued_at_unix,
+            expires_at_unix,
+            reason,
+            key_id,
+            signature_hex: "0".repeat(128),
+        };
+        grant.validate_fields()?;
+        let sig = keypair.sign(&grant.canonical_signing_bytes());
+        grant.signature_hex = hex::encode(sig.as_ref());
+        Ok(grant)
+    }
+
+    pub fn verify_signature(&self, public_key_bytes: &[u8]) -> bool {
+        if public_key_bytes.len() != 32 || !is_lower_hex_exact(&self.signature_hex, 128) {
+            return false;
+        }
+        let Ok(sig_bytes) = hex::decode(&self.signature_hex) else {
+            return false;
+        };
+        if sig_bytes.len() != 64 {
+            return false;
+        }
+        let msg = self.canonical_signing_bytes();
+        UnparsedPublicKey::new(&ED25519, public_key_bytes)
+            .verify(&msg, &sig_bytes)
+            .is_ok()
+    }
+}
+
+fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    require_0600: bool,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("stat {label} {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(anyhow!(
+            "refusing symlink or non-regular {label} {}",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {label} {}", path.display()))?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(anyhow!("refusing non-regular {label} {}", path.display()));
+    }
+    #[cfg(unix)]
+    if require_0600 {
+        let mode = fmeta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(anyhow!(
+                "{label} {} must have strict 0600 permissions (got {mode:04o})",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_0600;
+    if fmeta.len() > max_bytes {
+        return Err(anyhow!(
+            "{label} {} exceeds {max_bytes} byte limit",
+            path.display()
+        ));
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(fmeta.len().min(max_bytes) as usize));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read {label} {}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(anyhow!(
+            "{label} {} exceeds {max_bytes} byte limit",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+/// Load a 32-byte Ed25519 public key (and optional `key_id` when present in `veil-presign` JSON)
+/// from either `veil-presign` JSON (`public_key_hex` or `verifying_key_hex`) or a 64-char raw hex
+/// file (`O_NOFOLLOW`, bounded size) (`R1-16`).
+pub fn load_ed25519_public_key_file(path: &Path) -> Result<(Vec<u8>, Option<String>)> {
+    let raw = read_regular_file_bounded(path, MAX_KEY_FILE_BYTES, false, "public key")?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| anyhow!("public key {} is not valid UTF-8", path.display()))?
+        .trim();
+    let (hex_str, key_id) = if text.starts_with('{') {
+        let val: serde_json::Value = serde_json::from_str(text)
+            .with_context(|| format!("parse public key JSON {}", path.display()))?;
+        let key_hex = val
+            .get("public_key_hex")
+            .or_else(|| val.get("verifying_key_hex"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .ok_or_else(|| {
+                anyhow!(
+                    "public key JSON {} missing `public_key_hex` or `verifying_key_hex`",
+                    path.display()
+                )
+            })?
+            .to_string();
+        let extracted_key_id = match val.get("key_id") {
+            Some(v) => {
+                let s = v.as_str().map(str::trim).ok_or_else(|| {
+                    anyhow!("public key JSON {} has non-string `key_id`", path.display())
+                })?;
+                if s.is_empty() {
+                    return Err(anyhow!(
+                        "public key JSON {} has empty `key_id`",
+                        path.display()
+                    ));
+                }
+                Some(s.to_string())
+            }
+            None => None,
+        };
+        (key_hex, extracted_key_id)
+    } else {
+        (text.to_string(), None)
+    };
+    if hex_str.len() != 64 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow!(
+            "public key {} must be 64 hex characters (32 bytes)",
+            path.display()
+        ));
+    }
+    let bytes = hex::decode(&hex_str)?;
+    if bytes.len() != 32 {
+        return Err(anyhow!("public key must decode to 32 bytes"));
+    }
+    Ok((bytes, key_id))
+}
+
+/// Load an Ed25519 signing keypair from either `veil-presign` JSON (`secret_key_hex`/`seed_hex`),
+/// a 64-char raw hex seed file, or a PKCS#8 Ed25519 file (`0600` required on Unix, `O_NOFOLLOW`,
+/// bounded size, zeroized read buffer).
+pub fn load_ed25519_secret_key_file(path: &Path) -> Result<Ed25519KeyPair> {
+    let raw = read_regular_file_bounded(path, MAX_KEY_FILE_BYTES, true, "secret key")?;
+    if let Ok(text) = std::str::from_utf8(&raw) {
+        let trimmed = text.trim();
+        if trimmed.starts_with('{') {
+            let val: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|_| anyhow!("invalid secret key JSON in {}", path.display()))?;
+            let hex_val = val
+                .get("secret_key_hex")
+                .or_else(|| val.get("seed_hex"))
+                .or_else(|| val.get("signing_key_hex"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "secret key JSON {} missing `secret_key_hex` or `seed_hex`",
+                        path.display()
+                    )
+                })?;
+            return parse_ed25519_secret_hex(hex_val);
+        }
+        if (trimmed.len() == 64 || trimmed.len() == 128)
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return parse_ed25519_secret_hex(trimmed);
+        }
+    }
+    Ed25519KeyPair::from_pkcs8(&raw)
+        .map_err(|_| anyhow!("failed to parse Ed25519 secret key from {}", path.display()))
+}
+
+fn parse_ed25519_secret_hex(hex_str: &str) -> Result<Ed25519KeyPair> {
+    let decoded = Zeroizing::new(
+        hex::decode(hex_str).map_err(|_| anyhow!("invalid hex in Ed25519 secret key"))?,
+    );
+    match decoded.len() {
+        32 => Ed25519KeyPair::from_seed_unchecked(&decoded)
+            .map_err(|_| anyhow!("invalid 32-byte Ed25519 seed")),
+        64 => {
+            let kp = Ed25519KeyPair::from_seed_unchecked(&decoded[..32])
+                .map_err(|_| anyhow!("invalid Ed25519 seed in 64-byte key"))?;
+            if kp.public_key().as_ref() != &decoded[32..64] {
+                return Err(anyhow!("64-byte Ed25519 secret key public suffix mismatch"));
+            }
+            Ok(kp)
+        }
+        _ => Err(anyhow!(
+            "Ed25519 secret key hex must decode to 32 or 64 bytes"
+        )),
+    }
+}
+
+pub fn load_unlock_grant_file(path: &Path) -> Result<UnlockDestinationGrantV1> {
+    let raw = read_regular_file_bounded(path, MAX_GRANT_FILE_BYTES, false, "unlock grant")?;
+    let grant: UnlockDestinationGrantV1 = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse unlock grant JSON {}", path.display()))?;
+    Ok(grant)
+}
+
+fn compute_unlock_audit_hash(rec: &UnlockAuditRecord) -> String {
+    let mut ctx = ShaContext::new(&SHA256);
+    ctx.update(UNLOCK_AUDIT_CHAIN_DOMAIN);
+    let push_str = |c: &mut ShaContext, s: &str| {
+        c.update(&(s.len() as u32).to_be_bytes());
+        c.update(s.as_bytes());
+    };
+    push_str(&mut ctx, &rec.schema_version);
+    ctx.update(&rec.seq.to_be_bytes());
+    push_str(&mut ctx, &rec.prev_hash);
+    push_str(&mut ctx, &rec.grant_id);
+    push_str(&mut ctx, &rec.key_id);
+    push_str(&mut ctx, &rec.workload_id);
+    push_str(&mut ctx, &rec.destination);
+    push_str(&mut ctx, &rec.reason);
+    ctx.update(&rec.unlocked_at_unix.to_be_bytes());
+    push_str(&mut ctx, &rec.grant_sha256);
+    push_str(&mut ctx, &rec.prior_wal_head_hash);
+    ctx.update(&rec.prior_wal_seq.to_be_bytes());
+    push_str(&mut ctx, &rec.new_wal_head_hash);
+    ctx.update(&rec.new_wal_seq.to_be_bytes());
+    hex::encode(ctx.finish().as_ref())
+}
+
+fn inspect_unlock_audit_ledger_tail(ledger_path: &Path) -> Result<(u64, String, bool)> {
+    let parent = ledger_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_safe_state_dir(parent)?;
+    match fs::symlink_metadata(ledger_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(anyhow!(
+                    "refusing symlink or non-regular unlock audit ledger {}",
+                    ledger_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((0, "0".repeat(64), false));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let Some(raw) = read_wal_bytes_no_follow_bounded(ledger_path, MAX_UNLOCK_AUDIT_BYTES)? else {
+        return Ok((0, "0".repeat(64), false));
+    };
+    let needs_leading_newline = !raw.is_empty() && !raw.ends_with(b"\n");
+    let records = verify_unlock_audit_ledger_bytes(&raw)?;
+    match records.last() {
+        Some(last) => Ok((last.seq, last.entry_hash.clone(), needs_leading_newline)),
+        None => Ok((0, "0".repeat(64), needs_leading_newline)),
+    }
+}
+
+/// Verify every entry and hash-chain link in an `unlock-audit.jsonl` ledger file fail-closed.
+pub fn verify_unlock_audit_ledger(ledger_path: &Path) -> Result<Vec<UnlockAuditRecord>> {
+    let Some(raw) = read_wal_bytes_no_follow_bounded(ledger_path, MAX_UNLOCK_AUDIT_BYTES)? else {
+        return Ok(Vec::new());
+    };
+    verify_unlock_audit_ledger_bytes(&raw)
+}
+
+fn verify_unlock_audit_ledger_bytes(raw: &[u8]) -> Result<Vec<UnlockAuditRecord>> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| anyhow!("invalid UTF-8 in unlock audit ledger: {e}"))?;
+    let mut seq = 0u64;
+    let mut head = "0".repeat(64);
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: UnlockAuditRecord = serde_json::from_str(line)
+            .with_context(|| format!("parse unlock audit record line {}", idx + 1))?;
+        if rec.schema_version != UNLOCK_AUDIT_SCHEMA_VERSION {
+            return Err(anyhow!(
+                "unlock audit ledger line {} has invalid schema_version",
+                idx + 1
+            ));
+        }
+        let expected_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("unlock audit sequence overflow"))?;
+        if rec.seq != expected_seq {
+            return Err(anyhow!(
+                "unlock audit ledger sequence mismatch at line {}: expected {}, got {}",
+                idx + 1,
+                expected_seq,
+                rec.seq
+            ));
+        }
+        if rec.prev_hash != head {
+            return Err(anyhow!(
+                "unlock audit ledger hash chain broken at seq {}",
+                rec.seq
+            ));
+        }
+        let expected_hash = compute_unlock_audit_hash(&rec);
+        if rec.entry_hash != expected_hash {
+            return Err(anyhow!(
+                "unlock audit ledger tamper detected at seq {}",
+                rec.seq
+            ));
+        }
+        seq = rec.seq;
+        head = rec.entry_hash.clone();
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+fn append_unlock_audit_record(
+    ledger_path: &Path,
+    rec: &UnlockAuditRecord,
+    needs_leading_newline: bool,
+) -> Result<()> {
+    let existed = match fs::symlink_metadata(ledger_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(anyhow!(
+                    "refusing symlink or non-regular unlock audit ledger {}",
+                    ledger_path.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = opts
+        .open(ledger_path)
+        .with_context(|| format!("open unlock audit ledger {}", ledger_path.display()))?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(anyhow!(
+            "refusing non-regular unlock audit ledger {}",
+            ledger_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    if !existed || (fmeta.permissions().mode() & 0o777) != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    let mut buf = Vec::new();
+    if needs_leading_newline {
+        buf.push(b'\n');
+    }
+    serde_json::to_writer(&mut buf, rec)?;
+    buf.push(b'\n');
+    file.write_all(&buf)?;
+    file.flush()?;
+    file.sync_data()?;
+    Ok(())
 }
 
 fn dest_key(workload_id: &str, destination: &str) -> String {
@@ -1898,6 +3204,7 @@ mod tests {
         let snap_op = WalOp::CompactionSnapshot {
             tainted: Vec::new(),
             destinations: BTreeMap::new(),
+            used_unlock_grant_ids: Vec::new(),
         };
         let prev_hash = "0".repeat(64);
         let snap_hash = compute_wal_hash(u64::MAX, &prev_hash, &snap_op).unwrap();
@@ -1984,5 +3291,194 @@ mod tests {
             recover_err.contains("WAL sequence overflow"),
             "unexpected recovery replay error: {recover_err}"
         );
+    }
+
+    #[test]
+    fn r2a_01_single_colon_workload_id_rejected_for_strict_dest_key_injectivity() {
+        // ("foo:", "bar") vs ("foo", ":bar") would both format to "foo:::bar" unless any `:`
+        // is rejected in `workload_id`.
+        assert!(
+            validate_target_workload_id("foo:").is_err(),
+            "single trailing colon in workload_id must be rejected"
+        );
+        assert!(
+            validate_target_workload_id("foo:bar").is_err(),
+            "single interior colon in workload_id must be rejected"
+        );
+        assert!(
+            validate_target_workload_id("foo").is_ok(),
+            "valid workload_id without colons must succeed"
+        );
+
+        // ProxyConfigFile::validate rejects `workload_id = "foo:"` while permitting IPv6 `[::1]` upstream.
+        let mut cfg = crate::config::ProxyConfigFile::parse_toml(
+            r#"
+[server]
+listen_addr = "127.0.0.1:18080"
+workload_id = "foo"
+[upstream]
+base_url = "https://[::1]:19443"
+"#,
+        )
+        .expect("valid workload_id with IPv6 [::1] upstream must parse and validate");
+        assert!(cfg.validate().is_ok());
+
+        cfg.server.workload_id = "foo:".to_string();
+        assert!(
+            cfg.validate().is_err(),
+            "ProxyConfigFile::validate must reject workload_id containing `:`"
+        );
+
+        // UnlockDestinationGrantV1::validate_fields rejects ("foo:", "bar") while allowing ("foo", "[::1]").
+        let grant_bad = UnlockDestinationGrantV1 {
+            schema_version: UNLOCK_GRANT_SCHEMA_VERSION.to_string(),
+            grant_id: "grant-r2a01-bad".to_string(),
+            workload_id: "foo:".to_string(),
+            destination: "bar".to_string(),
+            wal_head_hash: "a".repeat(64),
+            wal_seq: 1,
+            issued_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_000_300,
+            reason: "Testing strict dest_key injectivity".to_string(),
+            key_id: "ops-key-1".to_string(),
+            signature_hex: "b".repeat(128),
+        };
+        assert!(
+            grant_bad.validate_fields().is_err(),
+            "UnlockDestinationGrantV1::validate_fields must reject workload_id `foo:`"
+        );
+
+        let grant_ipv6 = UnlockDestinationGrantV1 {
+            workload_id: "foo".to_string(),
+            destination: "https://[::1]:19443".to_string(),
+            ..grant_bad
+        };
+        assert!(
+            grant_ipv6.validate_fields().is_ok(),
+            "UnlockDestinationGrantV1::validate_fields must preserve IPv6 [::1] destinations"
+        );
+    }
+
+    #[test]
+    fn r2a_02_post_handoff_wal_write_latch_fails_closed() {
+        let dir = tempdir().unwrap();
+        let mut store = PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap();
+
+        let workload = "handoff-agent";
+        let dest = "https://api.example.invalid";
+        let (lock_res, _) = store
+            .evaluate_and_charge_budget(workload, dest, 1_000, 64, 40, 160, &["blob".to_string()])
+            .unwrap();
+        assert!(lock_res.is_err());
+        assert!(store.is_persistent_locked(workload, dest));
+
+        let rng = SystemRandom::new();
+        let mut seed = [0u8; 32];
+        rng.fill(&mut seed).unwrap();
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let now_unix = 1_700_000_200u64;
+        let grant = UnlockDestinationGrantV1::sign_new(
+            "grant-handoff-01".to_string(),
+            workload.to_string(),
+            dest.to_string(),
+            store.head_hash().to_string(),
+            store.seq(),
+            now_unix - 10,
+            300,
+            "Verified incident for post-handoff latch test".to_string(),
+            "ops-key-1".to_string(),
+            &kp,
+        )
+        .unwrap();
+
+        store.flush_and_sync().unwrap();
+        let wal_before = fs::read(store.wal_path()).unwrap();
+        let seq_before = store.seq();
+        let head_before = store.head_hash().to_string();
+
+        // Latch store as handed off to successor.
+        store.release_lock_for_handoff();
+
+        // 1. evaluate_and_charge_budget_with_dedup fails closed without writing WAL.
+        let eval_err = store
+            .evaluate_and_charge_budget_with_dedup(
+                workload,
+                "https://other.example.invalid",
+                2_000,
+                32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &[],
+                &[],
+                &[],
+            )
+            .expect_err("evaluate_and_charge_budget_with_dedup must fail closed after handoff");
+        assert!(
+            eval_err
+                .to_string()
+                .contains("WAL store handed off to successor"),
+            "unexpected error: {eval_err}"
+        );
+
+        // 2. Direct append_op fails closed without writing WAL.
+        let append_err = store
+            .append_op(WalOp::RecordTaint(TaintRecord {
+                content_sha256: sha256_hex(b"post-handoff-secret"),
+                origin_session: "sess-post".to_string(),
+                trust: TrustLevel::Untrusted,
+                sensitivity: SensitivityLevel::HighlySensitive,
+                label: "post-handoff".to_string(),
+                recorded_at_ms: 2_001,
+            }))
+            .expect_err("append_op must fail closed after handoff");
+        assert!(
+            append_err
+                .to_string()
+                .contains("WAL store handed off to successor"),
+            "unexpected error: {append_err}"
+        );
+
+        // 3. compact fails closed without writing WAL.
+        let compact_err = store
+            .compact()
+            .expect_err("compact must fail closed after handoff");
+        assert!(
+            compact_err
+                .to_string()
+                .contains("WAL store handed off to successor"),
+            "unexpected error: {compact_err}"
+        );
+
+        // 4. unlock_destination fails closed without writing audit ledger or WAL.
+        let audit_path = dir.path().join("post-handoff-audit.jsonl");
+        let unlock_err = store
+            .unlock_destination(
+                &grant,
+                kp.public_key().as_ref(),
+                Some("ops-key-1"),
+                now_unix,
+                Some(&audit_path),
+            )
+            .expect_err("unlock_destination must fail closed after handoff");
+        assert!(
+            unlock_err
+                .to_string()
+                .contains("WAL store handed off to successor"),
+            "unexpected error: {unlock_err}"
+        );
+        assert!(
+            !audit_path.exists(),
+            "post-handoff unlock_destination must not create or append to audit ledger"
+        );
+        assert!(store.is_persistent_locked(workload, dest));
+
+        // WAL bytes and store metadata must remain untouched.
+        assert_eq!(store.seq(), seq_before);
+        assert_eq!(store.head_hash(), head_before);
+        assert_eq!(fs::read(store.wal_path()).unwrap(), wal_before);
     }
 }

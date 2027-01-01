@@ -5,8 +5,11 @@
 //! - **Tier A — Direct Production-Code Proofs**: Functions in this crate called directly by
 //!   `veil-proxy` production code (`validate_upstream_url_parts`, `is_imds_or_metadata_host`,
 //!   `check_json_nesting_depth`, `wal_classify_corrupt_line`, `wal_next_seq`,
-//!   `wal_wal_size_allowed`, `wal_step_persistent_lock`), formally proven against symbolic
-//!   byte/host/state inputs.
+//!   `wal_wal_size_allowed`, `wal_step_persistent_lock`, `clamp_persistence_u64`,
+//!   `SlabLruState`, `slab_lru_touch_front`, `slab_lru_insert_at_front`,
+//!   `slab_lru_evict_tail`, `slab_lru_trim_to_capacity`, `exempt_dedup_quota_step`,
+//!   `authorize_unlock_destination`), formally
+//!   proven against symbolic byte/host/state inputs.
 //! - **Tier B — Policy Decision Specification Models** (13 Lv 8–13 harnesses): Pure state-machine
 //!   specifications verifying monotonicity, non-escalation, BFT quorum intersection, Aegis
 //!   gap-latching, release admission, and active-deception bounds.
@@ -1435,6 +1438,608 @@ pub fn wal_step_persistent_lock(
     }
 }
 
+/// Safe hard-clamped bounds and secure defaults for `[persistence]` TOML budget configuration (Lv 71).
+pub struct PersistenceBudgetLimits;
+
+impl PersistenceBudgetLimits {
+    pub const EXEMPT_DEDUP_LRU_CAP_DEFAULT: u64 = 256;
+    pub const EXEMPT_DEDUP_LRU_CAP_MIN: u64 = 0;
+    pub const EXEMPT_DEDUP_LRU_CAP_MAX: u64 = 4_096;
+
+    pub const MAX_EXEMPT_ARTIFACTS_DEFAULT: u64 = 544;
+    pub const MAX_EXEMPT_ARTIFACTS_MIN: u64 = 64;
+    pub const MAX_EXEMPT_ARTIFACTS_MAX: u64 = 4_096;
+
+    pub const MAX_EXEMPT_ARTIFACT_BYTES_DEFAULT: u64 = 32_768;
+    pub const MAX_EXEMPT_ARTIFACT_BYTES_MIN: u64 = 4_096;
+    pub const MAX_EXEMPT_ARTIFACT_BYTES_MAX: u64 = 262_144;
+
+    pub const MAX_EXEMPT_UUIDS_DEFAULT: u64 = 1_200;
+    pub const MAX_EXEMPT_UUIDS_MIN: u64 = 64;
+    pub const MAX_EXEMPT_UUIDS_MAX: u64 = 8_192;
+
+    pub const MAX_EXEMPT_UUID_BYTES_DEFAULT: u64 = 45_056;
+    pub const MAX_EXEMPT_UUID_BYTES_MIN: u64 = 4_096;
+    pub const MAX_EXEMPT_UUID_BYTES_MAX: u64 = 327_680;
+
+    pub const MAX_WAL_ENTRIES_DEFAULT: u64 = 4_096;
+    pub const MAX_WAL_ENTRIES_MIN: u64 = 256;
+    pub const MAX_WAL_ENTRIES_MAX: u64 = 65_536;
+}
+
+/// Direct production helper: clamps a `[persistence]` budget parameter into `[min, max]`,
+/// returning `(effective_value, was_clamped)`.
+pub const fn clamp_persistence_u64(val: u64, min: u64, max: u64) -> (u64, bool) {
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    if val < lo {
+        (lo, true)
+    } else if val > hi {
+        (hi, true)
+    } else {
+        (val, false)
+    }
+}
+
+/// Production O(1) doubly-linked slab slot used directly by
+/// `veil-proxy::persistence::BoundedDigestLru` and Kani bounded model checking harnesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LruSlabSlot<K> {
+    pub key: K,
+    pub prev: Option<usize>,
+    pub next: Option<usize>,
+    pub occupied: bool,
+}
+
+impl<K> LruSlabSlot<K> {
+    pub const fn empty(key: K) -> Self {
+        Self {
+            key,
+            prev: None,
+            next: None,
+            occupied: false,
+        }
+    }
+}
+
+/// Production O(1) doubly-linked slab LRU metadata (`head` = MRU, `tail` = LRU).
+/// Zero dependencies, zero `unsafe`, shared verbatim between `veil-proxy::persistence::BoundedDigestLru`
+/// and the direct production-code Kani proofs (`R1-04`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabLruState {
+    pub head: Option<usize>,
+    pub tail: Option<usize>,
+    pub len: usize,
+    pub capacity: usize,
+}
+
+/// Outcome of inserting a novel key at the MRU head via `slab_lru_insert_at_front`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlabInsertOutcome<K> {
+    /// `capacity == 0` (deduplication disabled) or backing slice too small for a new slot.
+    Disabled,
+    /// Inserted into fresh slot index `idx` (`state.len` incremented by 1).
+    InsertedAt { idx: usize },
+    /// Cache was at capacity: reused tail slot `idx`, evicted `evicted_key`, moved `idx` to MRU head.
+    EvictedTailAndInserted { idx: usize, evicted_key: K },
+}
+
+/// Direct production helper: clamps an LRU capacity into `PersistenceBudgetLimits` safe bounds.
+pub const fn slab_lru_clamped_capacity(capacity: usize) -> usize {
+    clamp_persistence_u64(
+        capacity as u64,
+        PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_MIN,
+        PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_MAX,
+    )
+    .0 as usize
+}
+
+impl SlabLruState {
+    pub const fn new(capacity: usize) -> Self {
+        Self {
+            head: None,
+            tail: None,
+            len: 0,
+            capacity: slab_lru_clamped_capacity(capacity),
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub const fn needs_new_slot(&self) -> bool {
+        self.capacity > 0 && self.len < self.capacity
+    }
+
+    pub fn clear(&mut self) {
+        self.head = None;
+        self.tail = None;
+        self.len = 0;
+    }
+}
+
+/// Direct production helper: verifies `state.len <= state.capacity` and empty/non-empty
+/// head/tail coherence.
+pub const fn slab_lru_len_bounded(state: &SlabLruState) -> bool {
+    let empty_ok = if state.len == 0 {
+        state.head.is_none() && state.tail.is_none()
+    } else {
+        state.head.is_some() && state.tail.is_some()
+    };
+    state.len <= state.capacity
+        && state.capacity <= PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_MAX as usize
+        && empty_ok
+}
+
+/// Direct production helper: returns the key currently at the MRU head, if any.
+pub fn slab_lru_head_key<K: Copy>(state: &SlabLruState, slots: &[LruSlabSlot<K>]) -> Option<K> {
+    if state.len == 0 {
+        return None;
+    }
+    let head = state.head?;
+    if head < slots.len() {
+        Some(slots[head].key)
+    } else {
+        None
+    }
+}
+
+/// Direct production helper: promotes an active slot `idx` to the MRU head in O(1).
+pub fn slab_lru_touch_front<K>(
+    state: &mut SlabLruState,
+    slots: &mut [LruSlabSlot<K>],
+    idx: usize,
+) -> bool {
+    if state.capacity == 0 || state.len == 0 || idx >= slots.len() || !slots[idx].occupied {
+        return false;
+    }
+    if state.head == Some(idx) {
+        return true;
+    }
+    let prev = slots[idx].prev;
+    let next = slots[idx].next;
+    // Reject detached / inactive slot indices if caller passed an out-of-list slot.
+    if prev.is_none() && next.is_none() {
+        return false;
+    }
+    if let Some(p) = prev {
+        if p >= slots.len() {
+            return false;
+        }
+        slots[p].next = next;
+    }
+    if let Some(n) = next {
+        if n >= slots.len() {
+            return false;
+        }
+        slots[n].prev = prev;
+    } else {
+        state.tail = prev;
+    }
+
+    let old_head = state.head;
+    slots[idx].prev = None;
+    slots[idx].next = old_head;
+    if let Some(h) = old_head {
+        if h < slots.len() {
+            slots[h].prev = Some(idx);
+        }
+    }
+    state.head = Some(idx);
+    if state.tail.is_none() {
+        state.tail = Some(idx);
+    }
+    true
+}
+
+/// Direct production helper: inserts a novel `key` at the MRU head in O(1), allocating slot
+/// `state.len` while `state.len < state.capacity` or reusing/evicting `state.tail` when full.
+pub fn slab_lru_insert_at_front<K: Copy>(
+    state: &mut SlabLruState,
+    slots: &mut [LruSlabSlot<K>],
+    key: K,
+) -> SlabInsertOutcome<K> {
+    if state.capacity == 0 {
+        return SlabInsertOutcome::Disabled;
+    }
+    if state.len < state.capacity {
+        let idx = state.len;
+        if idx >= slots.len() {
+            return SlabInsertOutcome::Disabled;
+        }
+        let old_head = state.head;
+        slots[idx] = LruSlabSlot {
+            key,
+            prev: None,
+            next: old_head,
+            occupied: true,
+        };
+        if let Some(h) = old_head {
+            if h < slots.len() {
+                slots[h].prev = Some(idx);
+            }
+        } else {
+            state.tail = Some(idx);
+        }
+        state.head = Some(idx);
+        state.len += 1;
+        SlabInsertOutcome::InsertedAt { idx }
+    } else {
+        let Some(evict_idx) = state.tail else {
+            return SlabInsertOutcome::Disabled;
+        };
+        if evict_idx >= slots.len() {
+            return SlabInsertOutcome::Disabled;
+        }
+        let evicted_key = slots[evict_idx].key;
+        slots[evict_idx].key = key;
+        slots[evict_idx].occupied = true;
+        slab_lru_touch_front(state, slots, evict_idx);
+        SlabInsertOutcome::EvictedTailAndInserted {
+            idx: evict_idx,
+            evicted_key,
+        }
+    }
+}
+
+/// Direct production helper: removes and returns `(evicted_slot_idx, evicted_key)` from the LRU tail.
+///
+/// Compacts the vacated `tail_idx` by relocating `slots[last_idx]` (`last_idx = state.len` after
+/// decrement) into `slots[tail_idx]` and rewiring its neighbors plus `head`/`tail` whenever
+/// `tail_idx != last_idx`, then resets `slots[last_idx]` to unoccupied (`occupied = false`,
+/// `prev = None`, `next = None`). This guarantees active slot indices are strictly `0..state.len`
+/// across arbitrary shrink/grow/insert sequences (`R2B-01`).
+pub fn slab_lru_evict_tail<K: Copy>(
+    state: &mut SlabLruState,
+    slots: &mut [LruSlabSlot<K>],
+) -> Option<(usize, K)> {
+    if state.len == 0 {
+        return None;
+    }
+    let tail_idx = state.tail?;
+    if tail_idx >= slots.len() {
+        return None;
+    }
+    let evicted_key = slots[tail_idx].key;
+    let prev = slots[tail_idx].prev;
+    slots[tail_idx].prev = None;
+    slots[tail_idx].next = None;
+    slots[tail_idx].occupied = false;
+    state.len -= 1;
+    match prev {
+        Some(p) if p < slots.len() && state.len > 0 => {
+            slots[p].next = None;
+            state.tail = Some(p);
+        }
+        _ => {
+            state.head = None;
+            state.tail = None;
+            state.len = 0;
+        }
+    }
+    let last_idx = state.len;
+    if state.len > 0 && tail_idx != last_idx && last_idx < slots.len() {
+        let moved = slots[last_idx];
+        slots[tail_idx] = moved;
+        if let Some(mp) = moved.prev {
+            if mp < slots.len() {
+                slots[mp].next = Some(tail_idx);
+            }
+        }
+        if let Some(mn) = moved.next {
+            if mn < slots.len() {
+                slots[mn].prev = Some(tail_idx);
+            }
+        }
+        if state.head == Some(last_idx) {
+            state.head = Some(tail_idx);
+        }
+        if state.tail == Some(last_idx) {
+            state.tail = Some(tail_idx);
+        }
+        slots[last_idx].prev = None;
+        slots[last_idx].next = None;
+        slots[last_idx].occupied = false;
+    }
+    Some((tail_idx, evicted_key))
+}
+
+/// Direct production helper: updates `state.capacity` to `slab_lru_clamped_capacity(new_capacity)`
+/// and evicts LRU tail entries until `state.len <= state.capacity`, invoking `on_evict` for each
+/// evicted key. Returns the number of evicted entries.
+pub fn slab_lru_trim_to_capacity<K: Copy, F: FnMut(K)>(
+    state: &mut SlabLruState,
+    slots: &mut [LruSlabSlot<K>],
+    new_capacity: usize,
+    mut on_evict: F,
+) -> usize {
+    let clamped = slab_lru_clamped_capacity(new_capacity);
+    state.capacity = clamped;
+    let mut evicted = 0usize;
+    while state.len > clamped {
+        if let Some((_, key)) = slab_lru_evict_tail(state, slots) {
+            on_evict(key);
+            evicted += 1;
+        } else {
+            break;
+        }
+    }
+    evicted
+}
+
+/// Direct production helper: walks active entries strictly from MRU head to LRU tail
+/// (bounded by `state.len` to guarantee cycle-free termination).
+pub fn slab_lru_walk_mru<K: Copy, F: FnMut(K)>(
+    state: &SlabLruState,
+    slots: &[LruSlabSlot<K>],
+    mut visit: F,
+) {
+    let mut cursor = state.head;
+    let mut steps = 0usize;
+    while let Some(idx) = cursor {
+        if steps >= state.len || idx >= slots.len() {
+            break;
+        }
+        let slot = &slots[idx];
+        visit(slot.key);
+        cursor = slot.next;
+        steps += 1;
+    }
+}
+
+/// Direct production helper: searches active entries along the MRU chain for `key`.
+pub fn slab_lru_find_slot<K: PartialEq>(
+    state: &SlabLruState,
+    slots: &[LruSlabSlot<K>],
+    key: &K,
+) -> Option<usize> {
+    if state.capacity == 0 || state.len == 0 {
+        return None;
+    }
+    let mut cursor = state.head;
+    let mut steps = 0usize;
+    while let Some(idx) = cursor {
+        if steps >= state.len || idx >= slots.len() {
+            break;
+        }
+        if &slots[idx].key == key {
+            return Some(idx);
+        }
+        cursor = slots[idx].next;
+        steps += 1;
+    }
+    None
+}
+
+/// Decision returned by `exempt_dedup_quota_step` for a candidate artifact or UUID/ULID token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExemptDedupDecision {
+    /// Destination is already persistently locked: always deny (`429`), even on LRU hit.
+    DeniedLocked,
+    /// Context-verified token matched destination's bounded LRU cache: exempt with 0 quota charge.
+    ExemptHitZeroQuota,
+    /// Context-verified novel token fit within persistent exempt quota: exempt and charge quota.
+    ExemptNovelCharged,
+    /// Context missing or persistent exempt quota exhausted: charge full covert entropy.
+    ChargeCovertEntropy,
+}
+
+/// Outcome of a single candidate artifact/UUID exemption + deduplication decision step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExemptDedupStepOutcome {
+    pub decision: ExemptDedupDecision,
+    pub next_used_count: u64,
+    pub next_used_bytes: u64,
+    pub next_locked: bool,
+    pub charged_covert_bytes: u64,
+}
+
+/// Direct production helper: evaluates whether a candidate artifact or UUID/ULID token is
+/// denied due to persistent lock, exempted via bounded LRU hit (0 quota), exempted as a novel
+/// token within quota, or charged as covert entropy (potentially tripping `persistent_locked`).
+#[allow(clippy::too_many_arguments)]
+pub fn exempt_dedup_quota_step(
+    prev_locked: bool,
+    context_verified: bool,
+    lru_hit: bool,
+    token_bytes: u64,
+    used_count: u64,
+    used_bytes: u64,
+    max_count: u64,
+    max_bytes: u64,
+    prev_covert_bytes: u64,
+    max_covert_bytes: u64,
+) -> ExemptDedupStepOutcome {
+    if prev_locked {
+        return ExemptDedupStepOutcome {
+            decision: ExemptDedupDecision::DeniedLocked,
+            next_used_count: used_count,
+            next_used_bytes: used_bytes,
+            next_locked: true,
+            charged_covert_bytes: 0,
+        };
+    }
+    if context_verified {
+        if lru_hit {
+            return ExemptDedupStepOutcome {
+                decision: ExemptDedupDecision::ExemptHitZeroQuota,
+                next_used_count: used_count,
+                next_used_bytes: used_bytes,
+                next_locked: false,
+                charged_covert_bytes: 0,
+            };
+        }
+        let cand_count = used_count.saturating_add(1);
+        let cand_bytes = used_bytes.saturating_add(token_bytes);
+        if cand_count <= max_count && cand_bytes <= max_bytes {
+            return ExemptDedupStepOutcome {
+                decision: ExemptDedupDecision::ExemptNovelCharged,
+                next_used_count: cand_count,
+                next_used_bytes: cand_bytes,
+                next_locked: false,
+                charged_covert_bytes: 0,
+            };
+        }
+    }
+    let next_covert = prev_covert_bytes.saturating_add(token_bytes);
+    let next_locked = token_bytes > 0 && next_covert > max_covert_bytes;
+    ExemptDedupStepOutcome {
+        decision: ExemptDedupDecision::ChargeCovertEntropy,
+        next_used_count: used_count,
+        next_used_bytes: used_bytes,
+        next_locked,
+        charged_covert_bytes: token_bytes,
+    }
+}
+
+/// Maximum allowed TTL (`expires_at_unix - issued_at_unix`) for a signed unlock grant (15 minutes).
+pub const MAX_UNLOCK_GRANT_TTL_SECS: u64 = 900;
+/// Maximum allowed future clock skew (`issued_at_unix - now_unix`) for a signed unlock grant.
+pub const MAX_UNLOCK_CLOCK_SKEW_SECS: u64 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlockAuthError {
+    InvalidSignature,
+    InvalidGrantFormat,
+    InvalidTtl,
+    NotYetValid,
+    Expired,
+    TargetMismatch,
+    WalHeadMismatch,
+    WalSeqMismatch,
+    ReplayRejected,
+    NotCurrentlyLocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnlockAuthInput {
+    pub sig_valid: bool,
+    pub format_valid: bool,
+    pub issued_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub now_unix: u64,
+    pub target_matches: bool,
+    pub head_hash_matches: bool,
+    pub wal_seq_matches: bool,
+    pub grant_already_used: bool,
+    pub currently_locked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnlockAuthOutcome {
+    pub authorized: bool,
+    pub next_locked: bool,
+    pub error: Option<UnlockAuthError>,
+}
+
+/// Direct production helper: fail-closed authorization gate for audited
+/// `veil-proxy unlock-destination` operations (Lv 71).
+///
+/// Transitions `locked -> unlocked` (`next_locked = false`) ONLY when signature validity,
+/// grant format, TTL (`1..=900s`), validity window, target binding, WAL head hash & sequence
+/// binding, single-use anti-replay, and current lock status ALL hold simultaneously.
+pub fn authorize_unlock_destination(input: UnlockAuthInput) -> UnlockAuthOutcome {
+    let deny = |err: UnlockAuthError| UnlockAuthOutcome {
+        authorized: false,
+        next_locked: input.currently_locked,
+        error: Some(err),
+    };
+    if !input.sig_valid {
+        return deny(UnlockAuthError::InvalidSignature);
+    }
+    if !input.format_valid {
+        return deny(UnlockAuthError::InvalidGrantFormat);
+    }
+    if input.expires_at_unix <= input.issued_at_unix {
+        return deny(UnlockAuthError::InvalidTtl);
+    }
+    let ttl = input.expires_at_unix - input.issued_at_unix;
+    if ttl == 0 || ttl > MAX_UNLOCK_GRANT_TTL_SECS {
+        return deny(UnlockAuthError::InvalidTtl);
+    }
+    if input.now_unix.saturating_add(MAX_UNLOCK_CLOCK_SKEW_SECS) < input.issued_at_unix {
+        return deny(UnlockAuthError::NotYetValid);
+    }
+    if input.now_unix >= input.expires_at_unix {
+        return deny(UnlockAuthError::Expired);
+    }
+    if !input.target_matches {
+        return deny(UnlockAuthError::TargetMismatch);
+    }
+    if !input.head_hash_matches {
+        return deny(UnlockAuthError::WalHeadMismatch);
+    }
+    if !input.wal_seq_matches {
+        return deny(UnlockAuthError::WalSeqMismatch);
+    }
+    if input.grant_already_used {
+        return deny(UnlockAuthError::ReplayRejected);
+    }
+    if !input.currently_locked {
+        return deny(UnlockAuthError::NotCurrentlyLocked);
+    }
+    UnlockAuthOutcome {
+        authorized: true,
+        next_locked: false,
+        error: None,
+    }
+}
+
+#[cfg(any(kani, test))]
+fn assert_slab_lru_invariants<K: Copy + Eq + Default>(
+    state: &SlabLruState,
+    slots: &[LruSlabSlot<K>; 4],
+) {
+    assert!(slab_lru_len_bounded(state));
+    assert!(state.len <= 4);
+
+    let mut walked = [K::default(); 4];
+    let mut seen_idx = [false; 4];
+    let mut count = 0usize;
+    let mut cursor = state.head;
+    let mut prev_idx: Option<usize> = None;
+    while let Some(idx) = cursor {
+        assert!(idx < state.len);
+        assert!(idx < 4);
+        assert!(count < 4);
+        assert!(!seen_idx[idx]);
+        assert!(slots[idx].occupied);
+        assert!(slots[idx].prev == prev_idx);
+        assert!(slots[idx].next != Some(idx));
+        seen_idx[idx] = true;
+        walked[count] = slots[idx].key;
+        prev_idx = Some(idx);
+        cursor = slots[idx].next;
+        count += 1;
+    }
+    assert!(count == state.len);
+    assert!(prev_idx == state.tail);
+
+    let mut s = 0usize;
+    while s < 4 {
+        if s < state.len {
+            assert!(seen_idx[s]);
+            assert!(slots[s].occupied);
+        } else {
+            assert!(!seen_idx[s]);
+            assert!(!slots[s].occupied);
+            assert!(slots[s].prev.is_none());
+            assert!(slots[s].next.is_none());
+        }
+        s += 1;
+    }
+
+    let mut i = 0usize;
+    while i < count {
+        let mut j = i + 1;
+        while j < count {
+            assert!(walked[i] != walked[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
 #[cfg(kani)]
 mod direct_prod_kani_proofs {
     use super::*;
@@ -1712,6 +2317,467 @@ mod direct_prod_kani_proofs {
         assert!(!wal_wal_size_allowed(u64::MAX));
         assert!(wal_wal_size_allowed(bytes) == (bytes <= MAX_WAL_BYTES));
     }
+
+    /// Direct Production Proof 20: The exact production doubly-linked slab LRU core
+    /// (`SlabLruState`, `slab_lru_touch_front`, `slab_lru_insert_at_front`, `slab_lru_trim_to_capacity`)
+    /// never exceeds `cap` across arbitrary insert/touch sequences (including `cap == 0`),
+    /// maintains symmetric cycle-free doubly-linked pointers, preserves uniqueness, and keeps
+    /// the most recently inserted/touched key at `head` whenever `cap > 0`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_prod_exempt_lru_capacity_bound() {
+        let cap: usize = kani::any();
+        kani::assume(cap <= 4);
+        let mut state = SlabLruState::new(cap);
+        let mut slots = [LruSlabSlot::empty(0u8); 4];
+        assert!(state.capacity == cap);
+        assert!(state.len == 0);
+        assert!(slab_lru_len_bounded(&state));
+
+        let mut step: usize = 0;
+        while step < 5 {
+            let k: u8 = kani::any();
+            let hit = if let Some(idx) = slab_lru_find_slot(&state, &slots, &k) {
+                let ok = slab_lru_touch_front(&mut state, &mut slots, idx);
+                assert!(ok);
+                true
+            } else {
+                let out = slab_lru_insert_at_front(&mut state, &mut slots, k);
+                if cap == 0 {
+                    assert!(matches!(out, SlabInsertOutcome::Disabled));
+                } else {
+                    assert!(!matches!(out, SlabInsertOutcome::Disabled));
+                }
+                false
+            };
+
+            assert!(slab_lru_len_bounded(&state));
+            assert!(state.len <= cap);
+            assert!(state.len <= 4);
+            if cap == 0 {
+                assert!(!hit);
+                assert!(state.len == 0);
+                assert!(state.head.is_none());
+                assert!(state.tail.is_none());
+                assert!(slab_lru_find_slot(&state, &slots, &k).is_none());
+            } else {
+                assert!(slab_lru_head_key(&state, &slots) == Some(k));
+                assert!(slab_lru_find_slot(&state, &slots, &k).is_some());
+            }
+            step += 1;
+        }
+
+        // Verify exact doubly-linked list structure, contiguous active slots `0..state.len`,
+        // no self-loops/duplicates, and pairwise key uniqueness along head -> tail.
+        assert_slab_lru_invariants(&state, &slots);
+    }
+
+    /// Direct Production Proof 20b (`R2B-01`): `slab_lru_trim_to_capacity` (shrink with tail
+    /// compaction) followed by capacity re-growth and subsequent insert/touch strictly preserves
+    /// contiguous `0..state.len` occupancy, zero self-loops, valid head/tail, and key uniqueness.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_prod_exempt_lru_trim_grow_compaction() {
+        let cap: usize = kani::any();
+        kani::assume(cap <= 4);
+        let mut state = SlabLruState::new(cap);
+        let mut slots = [LruSlabSlot::empty(0u8); 4];
+
+        let mut step: usize = 0;
+        while step < 3 {
+            let k: u8 = kani::any();
+            if let Some(idx) = slab_lru_find_slot(&state, &slots, &k) {
+                assert!(slab_lru_touch_front(&mut state, &mut slots, idx));
+            } else {
+                let _ = slab_lru_insert_at_front(&mut state, &mut slots, k);
+            }
+            step += 1;
+        }
+
+        let new_cap: usize = kani::any();
+        kani::assume(new_cap <= 4);
+        let prev_len = state.len;
+        let evicted = slab_lru_trim_to_capacity(&mut state, &mut slots, new_cap, |_| {});
+        assert!(state.len <= new_cap);
+        assert!(state.len + evicted == prev_len);
+        assert_slab_lru_invariants(&state, &slots);
+
+        let grown_cap: usize = kani::any();
+        kani::assume(grown_cap >= new_cap && grown_cap <= 4);
+        let grow_evicted = slab_lru_trim_to_capacity(&mut state, &mut slots, grown_cap, |_| {});
+        assert!(grow_evicted == 0);
+        assert!(state.capacity == grown_cap);
+
+        let post_k: u8 = kani::any();
+        if let Some(idx) = slab_lru_find_slot(&state, &slots, &post_k) {
+            assert!(slab_lru_touch_front(&mut state, &mut slots, idx));
+        } else {
+            let out = slab_lru_insert_at_front(&mut state, &mut slots, post_k);
+            if grown_cap == 0 {
+                assert!(matches!(out, SlabInsertOutcome::Disabled));
+            } else {
+                assert!(!matches!(out, SlabInsertOutcome::Disabled));
+            }
+        }
+        assert!(state.len <= grown_cap);
+        if grown_cap > 0 {
+            assert!(slab_lru_head_key(&state, &slots) == Some(post_k));
+            assert!(slab_lru_find_slot(&state, &slots, &post_k).is_some());
+        }
+        assert_slab_lru_invariants(&state, &slots);
+    }
+
+    /// Direct Production Proof 21: Repeated submission of an already-cached context-verified
+    /// digest hits the production slab LRU core (`slab_lru_find_slot` + `slab_lru_touch_front`),
+    /// consumes ZERO persistent quota, charges ZERO covert bytes, and preserves monotonicity.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_prod_exempt_lru_hit_charges_zero_quota() {
+        let cap: usize = kani::any();
+        kani::assume(cap >= 1 && cap <= 4);
+        let mut state = SlabLruState::new(cap);
+        let mut slots = [LruSlabSlot::empty(0u32); 4];
+
+        let key: u32 = kani::any();
+        let token_bytes: u64 = kani::any();
+        kani::assume(token_bytes > 0 && token_bytes <= 128);
+        let max_count: u64 = kani::any();
+        kani::assume(max_count >= 1 && max_count <= 4096);
+        let max_bytes: u64 = kani::any();
+        kani::assume(max_bytes >= token_bytes);
+
+        let hit1 = slab_lru_find_slot(&state, &slots, &key).is_some();
+        assert!(!hit1);
+        let ins = slab_lru_insert_at_front(&mut state, &mut slots, key);
+        assert!(matches!(ins, SlabInsertOutcome::InsertedAt { idx: 0 }));
+        let step1 = exempt_dedup_quota_step(
+            false,
+            true,
+            hit1,
+            token_bytes,
+            0,
+            0,
+            max_count,
+            max_bytes,
+            0,
+            28,
+        );
+        assert!(step1.decision == ExemptDedupDecision::ExemptNovelCharged);
+        assert!(step1.next_used_count == 1);
+        assert!(step1.next_used_bytes == token_bytes);
+        assert!(!step1.next_locked);
+
+        let mut rep: usize = 0;
+        let mut used_c = step1.next_used_count;
+        let mut used_b = step1.next_used_bytes;
+        while rep < 3 {
+            let found = slab_lru_find_slot(&state, &slots, &key);
+            assert!(found.is_some());
+            if let Some(idx) = found {
+                assert!(slab_lru_touch_front(&mut state, &mut slots, idx));
+            }
+            let st = exempt_dedup_quota_step(
+                false,
+                true,
+                true,
+                token_bytes,
+                used_c,
+                used_b,
+                max_count,
+                max_bytes,
+                0,
+                28,
+            );
+            assert!(st.decision == ExemptDedupDecision::ExemptHitZeroQuota);
+            assert!(st.next_used_count == used_c);
+            assert!(st.next_used_bytes == used_b);
+            assert!(st.charged_covert_bytes == 0);
+            assert!(!st.next_locked);
+            used_c = st.next_used_count;
+            used_b = st.next_used_bytes;
+            rep += 1;
+        }
+        assert!(used_c == 1);
+        assert!(used_b == token_bytes);
+    }
+
+    /// Direct Production Proof 22: Distinct tokens beyond persistent exemption quota always
+    /// miss the production slab LRU core, spill into covert entropy accounting, and transition
+    /// to `persistent_locked = true`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_prod_exempt_lru_distinct_exhaustion_locks() {
+        let max_count: u64 = kani::any();
+        kani::assume(max_count <= 2);
+        let k0: u32 = kani::any();
+        let k1: u32 = kani::any();
+        let k2: u32 = kani::any();
+        kani::assume(k0 != k1 && k1 != k2 && k0 != k2);
+        let keys = [k0, k1, k2];
+
+        let mut state = SlabLruState::new(4);
+        let mut slots = [LruSlabSlot::empty(0u32); 4];
+        let mut locked = false;
+        let mut used_count = 0u64;
+        let mut used_bytes = 0u64;
+        let mut covert_bytes = 0u64;
+
+        let mut idx: usize = 0;
+        while idx < 3 {
+            let hit = slab_lru_find_slot(&state, &slots, &keys[idx]).is_some();
+            assert!(!hit);
+            let out = exempt_dedup_quota_step(
+                locked,
+                true,
+                hit,
+                40,
+                used_count,
+                used_bytes,
+                max_count,
+                4096,
+                covert_bytes,
+                28,
+            );
+            if out.decision == ExemptDedupDecision::ExemptNovelCharged {
+                let ins = slab_lru_insert_at_front(&mut state, &mut slots, keys[idx]);
+                assert!(!matches!(ins, SlabInsertOutcome::Disabled));
+            }
+            used_count = out.next_used_count;
+            used_bytes = out.next_used_bytes;
+            covert_bytes = covert_bytes.saturating_add(out.charged_covert_bytes);
+            locked = out.next_locked;
+            if (idx as u64) == max_count {
+                assert!(out.decision == ExemptDedupDecision::ChargeCovertEntropy);
+                assert!(locked);
+            }
+            idx += 1;
+        }
+        assert!(locked);
+        assert!(slab_lru_len_bounded(&state));
+        assert!(state.len as u64 <= max_count);
+    }
+
+    /// Direct Production Proof 23: When `persistent_locked == true`, even an LRU hit with
+    /// valid context is unconditionally rejected (`DeniedLocked`), and when `context_verified == false`,
+    /// an LRU hit is never exempted.
+    #[kani::proof]
+    fn proof_prod_exempt_lru_locked_dest_stays_denied() {
+        let context_verified: bool = kani::any();
+        let lru_hit: bool = kani::any();
+        let token_bytes: u64 = kani::any();
+        let used_count: u64 = kani::any();
+        let used_bytes: u64 = kani::any();
+        let max_count: u64 = kani::any();
+        let max_bytes: u64 = kani::any();
+        let prev_covert: u64 = kani::any();
+        let max_covert: u64 = kani::any();
+
+        let locked_out = exempt_dedup_quota_step(
+            true,
+            context_verified,
+            lru_hit,
+            token_bytes,
+            used_count,
+            used_bytes,
+            max_count,
+            max_bytes,
+            prev_covert,
+            max_covert,
+        );
+        assert!(locked_out.decision == ExemptDedupDecision::DeniedLocked);
+        assert!(locked_out.next_locked);
+        assert!(locked_out.next_used_count == used_count);
+        assert!(locked_out.next_used_bytes == used_bytes);
+
+        let no_ctx_out = exempt_dedup_quota_step(
+            false,
+            false,
+            true,
+            token_bytes,
+            used_count,
+            used_bytes,
+            max_count,
+            max_bytes,
+            prev_covert,
+            max_covert,
+        );
+        assert!(no_ctx_out.decision == ExemptDedupDecision::ChargeCovertEntropy);
+    }
+
+    /// Direct Production Proof 24: `clamp_persistence_u64` always outputs `min <= out <= max`
+    /// for any symbolic `u64` (including `0` and `u64::MAX`) across both symbolic ranges and
+    /// all 6 `PersistenceBudgetLimits` ranges.
+    #[kani::proof]
+    fn proof_prod_persistence_budget_clamp_bounds() {
+        let val: u64 = kani::any();
+        let min: u64 = kani::any();
+        let max: u64 = kani::any();
+        kani::assume(min <= max);
+
+        let (out, clamped) = clamp_persistence_u64(val, min, max);
+        assert!(out >= min && out <= max);
+        assert!(clamped == (val < min || val > max));
+        if !clamped {
+            assert!(out == val);
+        }
+
+        let (c_lru, _) = clamp_persistence_u64(
+            val,
+            PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_MIN,
+            PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_MAX,
+        );
+        assert!(c_lru <= PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_MAX);
+
+        let (c_art, _) = clamp_persistence_u64(
+            val,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MAX,
+        );
+        assert!(
+            c_art >= PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MIN
+                && c_art <= PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MAX
+        );
+
+        let (c_art_b, _) = clamp_persistence_u64(
+            val,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACT_BYTES_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACT_BYTES_MAX,
+        );
+        assert!(
+            c_art_b >= PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACT_BYTES_MIN
+                && c_art_b <= PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACT_BYTES_MAX
+        );
+
+        let (c_uuid, _) = clamp_persistence_u64(
+            val,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUIDS_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUIDS_MAX,
+        );
+        assert!(
+            c_uuid >= PersistenceBudgetLimits::MAX_EXEMPT_UUIDS_MIN
+                && c_uuid <= PersistenceBudgetLimits::MAX_EXEMPT_UUIDS_MAX
+        );
+
+        let (c_uuid_b, _) = clamp_persistence_u64(
+            val,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUID_BYTES_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUID_BYTES_MAX,
+        );
+        assert!(
+            c_uuid_b >= PersistenceBudgetLimits::MAX_EXEMPT_UUID_BYTES_MIN
+                && c_uuid_b <= PersistenceBudgetLimits::MAX_EXEMPT_UUID_BYTES_MAX
+        );
+
+        let (c_wal, _) = clamp_persistence_u64(
+            val,
+            PersistenceBudgetLimits::MAX_WAL_ENTRIES_MIN,
+            PersistenceBudgetLimits::MAX_WAL_ENTRIES_MAX,
+        );
+        assert!(
+            c_wal >= PersistenceBudgetLimits::MAX_WAL_ENTRIES_MIN
+                && c_wal <= PersistenceBudgetLimits::MAX_WAL_ENTRIES_MAX
+        );
+
+        let (z_art, z_clamped) = clamp_persistence_u64(
+            0,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MAX,
+        );
+        assert!(z_art == PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MIN && z_clamped);
+        let (m_art, m_clamped) = clamp_persistence_u64(
+            u64::MAX,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MAX,
+        );
+        assert!(m_art == PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MAX && m_clamped);
+    }
+
+    fn any_unlock_input() -> UnlockAuthInput {
+        UnlockAuthInput {
+            sig_valid: kani::any(),
+            format_valid: kani::any(),
+            issued_at_unix: kani::any(),
+            expires_at_unix: kani::any(),
+            now_unix: kani::any(),
+            target_matches: kani::any(),
+            head_hash_matches: kani::any(),
+            wal_seq_matches: kani::any(),
+            grant_already_used: kani::any(),
+            currently_locked: kani::any(),
+        }
+    }
+
+    /// Direct Production Proof 25: `authorize_unlock_destination` unconditionally rejects
+    /// whenever `!sig_valid` and keeps `next_locked == currently_locked` (locked stays locked).
+    #[kani::proof]
+    fn proof_prod_unlock_rejects_invalid_signature() {
+        let mut input = any_unlock_input();
+        input.sig_valid = false;
+        let out = authorize_unlock_destination(input);
+        assert!(!out.authorized);
+        assert!(out.error == Some(UnlockAuthError::InvalidSignature));
+        assert!(out.next_locked == input.currently_locked);
+        if input.currently_locked {
+            assert!(out.next_locked);
+        }
+    }
+
+    /// Direct Production Proof 26: `authorize_unlock_destination` unconditionally rejects
+    /// whenever `now_unix >= expires_at_unix`, `ttl == 0`, `ttl > 900`, or
+    /// `now_unix + 60 < issued_at_unix`.
+    #[kani::proof]
+    fn proof_prod_unlock_rejects_expired_or_ttl() {
+        let input = any_unlock_input();
+        let out = authorize_unlock_destination(input);
+        let bad_ttl = input.expires_at_unix <= input.issued_at_unix
+            || (input.expires_at_unix - input.issued_at_unix) > MAX_UNLOCK_GRANT_TTL_SECS;
+        let expired = input.now_unix >= input.expires_at_unix;
+        let not_yet_valid =
+            input.now_unix.saturating_add(MAX_UNLOCK_CLOCK_SKEW_SECS) < input.issued_at_unix;
+        if bad_ttl || expired || not_yet_valid {
+            assert!(!out.authorized);
+            assert!(out.next_locked == input.currently_locked);
+        }
+    }
+
+    /// Direct Production Proof 27: `authorize_unlock_destination` unconditionally rejects
+    /// replayed grants, WAL head hash / seq mismatches, or target mismatches, and ONLY a
+    /// fully verified grant transitions `locked -> unlocked`.
+    #[kani::proof]
+    fn proof_prod_unlock_rejects_replay_or_mismatch() {
+        let input = any_unlock_input();
+        let out = authorize_unlock_destination(input);
+
+        if input.grant_already_used
+            || !input.head_hash_matches
+            || !input.wal_seq_matches
+            || !input.target_matches
+            || !input.currently_locked
+            || !input.format_valid
+            || !input.sig_valid
+        {
+            assert!(!out.authorized);
+            assert!(out.next_locked == input.currently_locked);
+        }
+
+        if out.authorized {
+            assert!(input.currently_locked);
+            assert!(!out.next_locked);
+            assert!(out.error.is_none());
+            assert!(input.sig_valid);
+            assert!(input.format_valid);
+            assert!(!input.grant_already_used);
+            assert!(input.head_hash_matches);
+            assert!(input.wal_seq_matches);
+            assert!(input.target_matches);
+            assert!(input.expires_at_unix > input.issued_at_unix);
+            assert!(input.expires_at_unix - input.issued_at_unix <= MAX_UNLOCK_GRANT_TTL_SECS);
+            assert!(input.now_unix < input.expires_at_unix);
+            assert!(
+                input.now_unix.saturating_add(MAX_UNLOCK_CLOCK_SKEW_SECS) >= input.issued_at_unix
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1838,5 +2904,218 @@ mod tests {
             wal_step_persistent_lock(true, 0, 0, u64::MAX, 0, 0, u64::MAX, 0, 0, u64::MAX);
         assert!(stay_locked.next_locked);
         assert_eq!(stay_locked.violation, WalPersistentViolation::AlreadyLocked);
+    }
+
+    #[test]
+    fn lv71_formal_lru_clamp_and_unlock_unit_checks() {
+        // 1. Production slab LRU core capacity, hit/miss, eviction, trim, and cap == 0
+        let mut disabled = SlabLruState::new(0);
+        let mut disabled_slots = [LruSlabSlot::empty(0u32); 4];
+        assert_eq!(
+            slab_lru_insert_at_front(&mut disabled, &mut disabled_slots, 1),
+            SlabInsertOutcome::Disabled
+        );
+        assert_eq!(disabled.len, 0);
+        assert!(slab_lru_find_slot(&disabled, &disabled_slots, &1).is_none());
+
+        let mut state = SlabLruState::new(3);
+        let mut slots = [LruSlabSlot::empty(0u32); 4];
+        assert_eq!(
+            slab_lru_insert_at_front(&mut state, &mut slots, 10),
+            SlabInsertOutcome::InsertedAt { idx: 0 }
+        );
+        assert_eq!(
+            slab_lru_insert_at_front(&mut state, &mut slots, 20),
+            SlabInsertOutcome::InsertedAt { idx: 1 }
+        );
+        assert_eq!(
+            slab_lru_insert_at_front(&mut state, &mut slots, 30),
+            SlabInsertOutcome::InsertedAt { idx: 2 }
+        );
+        assert_eq!(state.len, 3);
+        assert!(slab_lru_len_bounded(&state));
+        // Touch 10 -> moves 10 to MRU, so 20 becomes LRU
+        let idx10 = slab_lru_find_slot(&state, &slots, &10).unwrap();
+        assert!(slab_lru_touch_front(&mut state, &mut slots, idx10));
+        assert_eq!(slab_lru_head_key(&state, &slots), Some(10));
+        // Insert 40 -> evicts 20
+        assert_eq!(
+            slab_lru_insert_at_front(&mut state, &mut slots, 40),
+            SlabInsertOutcome::EvictedTailAndInserted {
+                idx: 1,
+                evicted_key: 20,
+            }
+        );
+        assert_eq!(state.len, 3);
+        let mut mru = Vec::new();
+        slab_lru_walk_mru(&state, &slots, |k| mru.push(k));
+        assert_eq!(mru, vec![40, 10, 30]);
+        // Trim capacity to 2 -> evicts 30
+        let mut trimmed_keys = Vec::new();
+        let evicted_cnt = slab_lru_trim_to_capacity(&mut state, &mut slots, 2, |k| {
+            trimmed_keys.push(k);
+        });
+        assert_eq!(evicted_cnt, 1);
+        assert_eq!(trimmed_keys, vec![30]);
+        assert_eq!(state.len, 2);
+        assert_slab_lru_invariants(&state, &slots);
+
+        // R2B-01: insert -> shrink (evicting tail_idx != last_idx) -> grow -> insert again
+        // must compact the vacated slot cleanly with zero self-loops and exact MRU order.
+        let mut sg_state = SlabLruState::new(3);
+        let mut sg_slots = [LruSlabSlot::empty(0u32); 4];
+        assert_eq!(
+            slab_lru_insert_at_front(&mut sg_state, &mut sg_slots, 100),
+            SlabInsertOutcome::InsertedAt { idx: 0 }
+        );
+        assert_eq!(
+            slab_lru_insert_at_front(&mut sg_state, &mut sg_slots, 200),
+            SlabInsertOutcome::InsertedAt { idx: 1 }
+        );
+        assert_eq!(
+            slab_lru_insert_at_front(&mut sg_state, &mut sg_slots, 300),
+            SlabInsertOutcome::InsertedAt { idx: 2 }
+        );
+        // MRU order: [300 (idx 2), 200 (idx 1), 100 (idx 0)] -> tail_idx (0) != last_idx (2).
+        let mut sg_evicted = Vec::new();
+        assert_eq!(
+            slab_lru_trim_to_capacity(&mut sg_state, &mut sg_slots, 2, |k| sg_evicted.push(k)),
+            1
+        );
+        assert_eq!(sg_evicted, vec![100]);
+        assert_slab_lru_invariants(&sg_state, &sg_slots);
+        let mut after_shrink = Vec::new();
+        slab_lru_walk_mru(&sg_state, &sg_slots, |k| after_shrink.push(k));
+        assert_eq!(after_shrink, vec![300, 200]);
+
+        // Grow capacity back to 4 and insert two fresh keys -> must allocate slots 2 and 3 cleanly.
+        assert_eq!(
+            slab_lru_trim_to_capacity(&mut sg_state, &mut sg_slots, 4, |_| {}),
+            0
+        );
+        assert_eq!(
+            slab_lru_insert_at_front(&mut sg_state, &mut sg_slots, 400),
+            SlabInsertOutcome::InsertedAt { idx: 2 }
+        );
+        assert_slab_lru_invariants(&sg_state, &sg_slots);
+        assert_eq!(
+            slab_lru_insert_at_front(&mut sg_state, &mut sg_slots, 500),
+            SlabInsertOutcome::InsertedAt { idx: 3 }
+        );
+        assert_slab_lru_invariants(&sg_state, &sg_slots);
+        let mut after_grow_insert = Vec::new();
+        slab_lru_walk_mru(&sg_state, &sg_slots, |k| after_grow_insert.push(k));
+        assert_eq!(after_grow_insert, vec![500, 400, 300, 200]);
+
+        // Shrink all the way down to 1 (relocating remaining node into slot 0), grow to 3, insert again.
+        assert_eq!(
+            slab_lru_trim_to_capacity(&mut sg_state, &mut sg_slots, 1, |_| {}),
+            3
+        );
+        assert_slab_lru_invariants(&sg_state, &sg_slots);
+        assert_eq!(slab_lru_head_key(&sg_state, &sg_slots), Some(500));
+        assert_eq!(
+            slab_lru_trim_to_capacity(&mut sg_state, &mut sg_slots, 3, |_| {}),
+            0
+        );
+        assert_eq!(
+            slab_lru_insert_at_front(&mut sg_state, &mut sg_slots, 600),
+            SlabInsertOutcome::InsertedAt { idx: 1 }
+        );
+        assert_eq!(
+            slab_lru_insert_at_front(&mut sg_state, &mut sg_slots, 700),
+            SlabInsertOutcome::InsertedAt { idx: 2 }
+        );
+        assert_slab_lru_invariants(&sg_state, &sg_slots);
+        let mut final_mru = Vec::new();
+        slab_lru_walk_mru(&sg_state, &sg_slots, |k| final_mru.push(k));
+        assert_eq!(final_mru, vec![700, 600, 500]);
+
+        // Shrink to 0, grow to 2, insert again.
+        assert_eq!(
+            slab_lru_trim_to_capacity(&mut sg_state, &mut sg_slots, 0, |_| {}),
+            3
+        );
+        assert_slab_lru_invariants(&sg_state, &sg_slots);
+        assert_eq!(
+            slab_lru_trim_to_capacity(&mut sg_state, &mut sg_slots, 2, |_| {}),
+            0
+        );
+        assert_eq!(
+            slab_lru_insert_at_front(&mut sg_state, &mut sg_slots, 800),
+            SlabInsertOutcome::InsertedAt { idx: 0 }
+        );
+        assert_slab_lru_invariants(&sg_state, &sg_slots);
+
+        // 2. exempt_dedup_quota_step
+        let hit = exempt_dedup_quota_step(false, true, true, 40, 544, 32768, 544, 32768, 0, 28);
+        assert_eq!(hit.decision, ExemptDedupDecision::ExemptHitZeroQuota);
+        assert_eq!(hit.next_used_count, 544);
+        assert!(!hit.next_locked);
+
+        let locked = exempt_dedup_quota_step(true, true, true, 40, 1, 40, 544, 32768, 0, 28);
+        assert_eq!(locked.decision, ExemptDedupDecision::DeniedLocked);
+        assert!(locked.next_locked);
+
+        let no_ctx = exempt_dedup_quota_step(false, false, true, 40, 1, 40, 544, 32768, 0, 28);
+        assert_eq!(no_ctx.decision, ExemptDedupDecision::ChargeCovertEntropy);
+        assert!(no_ctx.next_locked);
+
+        // 3. clamp_persistence_u64
+        assert_eq!(clamp_persistence_u64(0, 64, 4096), (64, true));
+        assert_eq!(clamp_persistence_u64(544, 64, 4096), (544, false));
+        assert_eq!(clamp_persistence_u64(u64::MAX, 64, 4096), (4096, true));
+        assert_eq!(clamp_persistence_u64(0, 0, 4096), (0, false));
+
+        // 4. authorize_unlock_destination
+        let valid = UnlockAuthInput {
+            sig_valid: true,
+            format_valid: true,
+            issued_at_unix: 1_000,
+            expires_at_unix: 1_300,
+            now_unix: 1_100,
+            target_matches: true,
+            head_hash_matches: true,
+            wal_seq_matches: true,
+            grant_already_used: false,
+            currently_locked: true,
+        };
+        let ok = authorize_unlock_destination(valid);
+        assert!(ok.authorized && !ok.next_locked && ok.error.is_none());
+
+        let bad_sig = authorize_unlock_destination(UnlockAuthInput {
+            sig_valid: false,
+            ..valid
+        });
+        assert!(!bad_sig.authorized && bad_sig.next_locked);
+        assert_eq!(bad_sig.error, Some(UnlockAuthError::InvalidSignature));
+
+        let expired = authorize_unlock_destination(UnlockAuthInput {
+            now_unix: 1_300,
+            ..valid
+        });
+        assert!(!expired.authorized && expired.next_locked);
+        assert_eq!(expired.error, Some(UnlockAuthError::Expired));
+
+        let ttl_too_long = authorize_unlock_destination(UnlockAuthInput {
+            expires_at_unix: 1_901,
+            ..valid
+        });
+        assert!(!ttl_too_long.authorized && ttl_too_long.next_locked);
+        assert_eq!(ttl_too_long.error, Some(UnlockAuthError::InvalidTtl));
+
+        let replay = authorize_unlock_destination(UnlockAuthInput {
+            grant_already_used: true,
+            ..valid
+        });
+        assert!(!replay.authorized && replay.next_locked);
+        assert_eq!(replay.error, Some(UnlockAuthError::ReplayRejected));
+
+        let head_mismatch = authorize_unlock_destination(UnlockAuthInput {
+            head_hash_matches: false,
+            ..valid
+        });
+        assert!(!head_mismatch.authorized && head_mismatch.next_locked);
+        assert_eq!(head_mismatch.error, Some(UnlockAuthError::WalHeadMismatch));
     }
 }

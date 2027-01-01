@@ -733,7 +733,11 @@ pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorRe
         .as_ref()
         .map(|c| resolve_workspace_rel(dir, &c.persistence.state_dir))
         .unwrap_or_else(|| dir.join("state"));
-    match PersistentStateStore::open(&state_dir, BudgetPolicy::default()) {
+    let (effective_budget, budget_warnings) = loaded_cfg
+        .as_ref()
+        .map(|c| c.persistence.effective_budget_policy())
+        .unwrap_or_else(|| (BudgetPolicy::default(), Vec::new()));
+    match PersistentStateStore::open(&state_dir, effective_budget) {
         Ok(store) => checks.push(DoctorCheck {
             id: "state_wal_ready".to_string(),
             status: CheckStatus::Pass,
@@ -749,6 +753,28 @@ pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorRe
             detail: format!("state WAL error at {}: {e}", state_dir.display()),
             remediation: Some("Ensure state_dir is writable and WAL is untampered.".into()),
         }),
+    }
+
+    // 5b. Persistence budget override posture (clamped or relaxed above secure defaults)
+    if loaded_cfg.is_some() {
+        if budget_warnings.is_empty() {
+            checks.push(DoctorCheck {
+                id: "persistence_budget_relaxed".to_string(),
+                status: CheckStatus::Pass,
+                detail: "persistence budget limits at or stricter than secure defaults".to_string(),
+                remediation: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "persistence_budget_relaxed".to_string(),
+                status: CheckStatus::Warn,
+                detail: budget_warnings.join("; "),
+                remediation: Some(
+                    "Review [persistence] budget overrides in veil-proxy.toml and revert to defaults unless justified."
+                        .into(),
+                ),
+            });
+        }
     }
 
     // 6. Host isolation posture (informational readiness for strict Linux kernel features)
@@ -1263,6 +1289,7 @@ pub async fn run_lv9_m2_suite(work_dir: &Path) -> Result<Lv9M2SuiteReport> {
             workload_id: "lv9-m2-agent".to_string(),
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
+            ..Default::default()
         },
         scanner,
         CredentialBroker::new(),

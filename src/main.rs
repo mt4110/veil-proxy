@@ -38,7 +38,10 @@ use veil_proxy::onboarding::{
     InitOptions,
 };
 use veil_proxy::os_policy::run_lv10_m3_l05_suite;
-use veil_proxy::persistence::{BudgetPolicy, PersistentStateStore};
+use veil_proxy::persistence::{
+    load_ed25519_public_key_file, load_ed25519_secret_key_file, load_unlock_grant_file,
+    BudgetPolicy, PersistentStateStore, UnlockDestinationGrantV1,
+};
 use veil_proxy::scanner::{
     RuleProfile, ScannerEngine, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH,
     DEFAULT_SCAN_TIMEOUT_MS,
@@ -575,6 +578,50 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Create and Ed25519-sign a short-lived, WAL-head-bound grant to unlock a persistently locked destination (Lv 71)
+    SignUnlockGrant {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        workload_id: String,
+        #[arg(long)]
+        destination: String,
+        #[arg(long)]
+        grant_id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        key_id: String,
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        ttl_secs: u64,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Verify a signed unlock grant fail-closed, unlock the destination in the WAL, and append a hash-chained audit record (Lv 71)
+    UnlockDestination {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        grant: PathBuf,
+        #[arg(long)]
+        public_key: PathBuf,
+        #[arg(long)]
+        audit_ledger: Option<PathBuf>,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Render a `veil-keeper` whitelist AppArmor profile to stdout or file
     RenderKeeperProfile {
         #[arg(long)]
@@ -660,6 +707,7 @@ async fn main() -> Result<()> {
                         listen
                     ));
                 }
+                veil_proxy::persistence::validate_target_workload_id(&workload_id)?;
                 let upstream_ref = upstream.as_deref().ok_or_else(|| {
                     anyhow!("--upstream is required when --config is not provided")
                 })?;
@@ -806,6 +854,7 @@ async fn main() -> Result<()> {
                             custom_ca_pem,
                             ..Default::default()
                         },
+                        budget_policy: BudgetPolicy::default(),
                     },
                     scanner,
                     broker,
@@ -1598,6 +1647,109 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Commands::SignUnlockGrant {
+            state_dir,
+            config,
+            workload_id,
+            destination,
+            grant_id,
+            reason,
+            key_id,
+            secret_key,
+            ttl_secs,
+            out,
+            now_unix,
+            json,
+        } => {
+            let budget_policy = match config.as_deref() {
+                Some(cfg_path) => {
+                    let file_cfg = ProxyConfigFile::load_from_path(cfg_path)?;
+                    file_cfg.persistence.effective_budget_policy().0
+                }
+                None => BudgetPolicy::default(),
+            };
+            let store = PersistentStateStore::open(&state_dir, budget_policy)?;
+            let kp = load_ed25519_secret_key_file(&secret_key)?;
+            let issued_at = now_unix.unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            });
+            let grant = UnlockDestinationGrantV1::sign_new(
+                grant_id,
+                workload_id,
+                destination,
+                store.head_hash().to_string(),
+                store.seq(),
+                issued_at,
+                ttl_secs,
+                reason,
+                key_id,
+                &kp,
+            )?;
+            let payload = format!("{}\n", serde_json::to_string_pretty(&grant)?);
+            write_private_file_atomic(&out, payload.as_bytes(), "unlock-grant")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&grant)?);
+            } else {
+                println!(
+                    "sign-unlock-grant grant_id={} workload_id={} destination={} wal_seq={} expires_at_unix={} out={}",
+                    grant.grant_id,
+                    grant.workload_id,
+                    grant.destination,
+                    grant.wal_seq,
+                    grant.expires_at_unix,
+                    out.display()
+                );
+            }
+        }
+        Commands::UnlockDestination {
+            state_dir,
+            config,
+            grant,
+            public_key,
+            audit_ledger,
+            now_unix,
+            json,
+        } => {
+            let budget_policy = match config.as_deref() {
+                Some(cfg_path) => {
+                    let file_cfg = ProxyConfigFile::load_from_path(cfg_path)?;
+                    file_cfg.persistence.effective_budget_policy().0
+                }
+                None => BudgetPolicy::default(),
+            };
+            let mut store = PersistentStateStore::open(&state_dir, budget_policy)?;
+            let grant_obj = load_unlock_grant_file(&grant)?;
+            let (pub_bytes, key_file_key_id) = load_ed25519_public_key_file(&public_key)?;
+            let now = now_unix.unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            });
+            let receipt = store.unlock_destination(
+                &grant_obj,
+                &pub_bytes,
+                key_file_key_id.as_deref(),
+                now,
+                audit_ledger.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+            } else {
+                println!(
+                    "unlock-destination grant_id={} workload_id={} destination={} new_wal_seq={} audit_seq={} ledger={}",
+                    receipt.grant_id,
+                    receipt.workload_id,
+                    receipt.destination,
+                    receipt.new_wal_seq,
+                    receipt.audit_entry_seq,
+                    receipt.audit_ledger_path
+                );
+            }
+        }
         Commands::RenderKeeperProfile {
             profile_name,
             workspace,
@@ -2026,5 +2178,92 @@ mod tests {
         assert!(validate_serve_config_flag_conflicts(&serve_with_retry).is_ok());
         assert_eq!(serve_with_retry.startup_retry_attempts, 12);
         assert_eq!(serve_with_retry.startup_retry_backoff_ms, 1000);
+    }
+
+    #[test]
+    fn parses_lv71_sign_unlock_grant_and_unlock_destination_cli_subcommands() {
+        let sign_cli = Cli::try_parse_from([
+            "veil-proxy",
+            "sign-unlock-grant",
+            "--state-dir",
+            "/tmp/veil-state",
+            "--config",
+            "/tmp/veil-proxy.toml",
+            "--workload-id",
+            "agent-1",
+            "--destination",
+            "https://api.openai.com",
+            "--grant-id",
+            "grant-2027-001",
+            "--reason",
+            "Verified false positive incident ticket INC-4242",
+            "--key-id",
+            "ops-key-1",
+            "--secret-key",
+            "/tmp/ops.key.json",
+            "--ttl-secs",
+            "300",
+            "--out",
+            "/tmp/grant.json",
+            "--now-unix",
+            "1700000000",
+            "--json",
+        ])
+        .expect("parse sign-unlock-grant");
+        match sign_cli.command {
+            Commands::SignUnlockGrant {
+                config,
+                workload_id,
+                destination,
+                grant_id,
+                ttl_secs,
+                now_unix,
+                json,
+                ..
+            } => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/veil-proxy.toml")));
+                assert_eq!(workload_id, "agent-1");
+                assert_eq!(destination, "https://api.openai.com");
+                assert_eq!(grant_id, "grant-2027-001");
+                assert_eq!(ttl_secs, 300);
+                assert_eq!(now_unix, Some(1_700_000_000));
+                assert!(json);
+            }
+            _ => panic!("unexpected command variant"),
+        }
+
+        let unlock_cli = Cli::try_parse_from([
+            "veil-proxy",
+            "unlock-destination",
+            "--state-dir",
+            "/tmp/veil-state",
+            "--config",
+            "/tmp/veil-proxy.toml",
+            "--grant",
+            "/tmp/grant.json",
+            "--public-key",
+            "/tmp/ops.pub.json",
+            "--audit-ledger",
+            "/tmp/unlock-audit.jsonl",
+            "--now-unix",
+            "1700000050",
+            "--json",
+        ])
+        .expect("parse unlock-destination");
+        match unlock_cli.command {
+            Commands::UnlockDestination {
+                config,
+                audit_ledger,
+                now_unix,
+                json,
+                ..
+            } => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/veil-proxy.toml")));
+                assert_eq!(audit_ledger, Some(PathBuf::from("/tmp/unlock-audit.jsonl")));
+                assert_eq!(now_unix, Some(1_700_000_050));
+                assert!(json);
+            }
+            _ => panic!("unexpected command variant"),
+        }
     }
 }

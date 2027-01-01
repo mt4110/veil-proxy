@@ -9,6 +9,9 @@
 //!    and scanned via `veil-core`.
 //! 3. Shannon entropy estimation for high-entropy covert channel accounting.
 
+use crate::persistence::{
+    compute_exempt_token_digest, BoundedDigestLru, EXEMPT_KIND_ARTIFACT, EXEMPT_KIND_UUID,
+};
 use crate::scanner::{FindingSummary, ScanOutcome, ScannerEngine};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -16,6 +19,7 @@ use data_encoding::{BASE32, BASE32_NOPAD};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
+use veil_formal_model::{exempt_dedup_quota_step, ExemptDedupDecision};
 
 pub const MAX_DECODE_DEPTH: usize = 3;
 pub const MAX_WINDOW_FRAGMENTS: usize = 64;
@@ -41,6 +45,18 @@ pub struct StealthAnalysis {
     pub exempted_uuid_count: usize,
     #[serde(default)]
     pub exempted_uuid_bytes: usize,
+    #[serde(default)]
+    pub dedup_hit_artifacts: usize,
+    #[serde(default)]
+    pub dedup_hit_uuids: usize,
+    #[serde(default)]
+    pub newly_exempt_artifact_digests: Vec<[u8; 32]>,
+    #[serde(default)]
+    pub newly_exempt_uuid_digests: Vec<[u8; 32]>,
+    #[serde(default)]
+    pub dedup_hit_artifact_digests: Vec<[u8; 32]>,
+    #[serde(default)]
+    pub dedup_hit_uuid_digests: Vec<[u8; 32]>,
 }
 
 /// Compute Shannon entropy (bits per byte) of a UTF-8 string.
@@ -2296,6 +2312,34 @@ pub fn analyze_stealth_with_budgets(
     remaining_uuid_count: usize,
     remaining_uuid_bytes: usize,
 ) -> StealthAnalysis {
+    analyze_stealth_with_budgets_and_dedup(
+        scanner,
+        current_strings,
+        prior_window,
+        remaining_artifact_count,
+        remaining_artifact_bytes,
+        remaining_uuid_count,
+        remaining_uuid_bytes,
+        None,
+    )
+}
+
+/// Analyze current payload strings with explicit cross-request persistent artifact/UUID
+/// exemption quotas AND optional per-destination O(1) bounded digest-LRU deduplication (Lv 71).
+///
+/// Context verification (`request_has_artifact_context`) is ALWAYS enforced on every request
+/// even when a token's domain-separated SHA-256 digest matches the destination LRU cache.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_stealth_with_budgets_and_dedup(
+    scanner: &ScannerEngine,
+    current_strings: &[String],
+    prior_window: &VecDeque<String>,
+    remaining_artifact_count: usize,
+    remaining_artifact_bytes: usize,
+    remaining_uuid_count: usize,
+    remaining_uuid_bytes: usize,
+    dedup_lru: Option<&BoundedDigestLru>,
+) -> StealthAnalysis {
     let fragments = extract_candidate_fragments(current_strings);
     let effective_artifact_cap = MAX_EXEMPT_ARTIFACTS_PER_REQUEST.min(remaining_artifact_count);
     let effective_uuid_cap = MAX_EXEMPT_UUIDS_PER_REQUEST.min(remaining_uuid_count);
@@ -2311,30 +2355,114 @@ pub fn analyze_stealth_with_budgets(
         remaining_artifact_bytes: usize,
         effective_uuid_cap: usize,
         remaining_uuid_bytes: usize,
+        dedup_lru: Option<&'a BoundedDigestLru>,
         total_bits: f64,
         high_entropy_bytes: usize,
         seen_exempt_uuids: BTreeSet<String>,
         exempted_uuid_bytes: usize,
+        seen_dedup_hit_uuids: BTreeSet<[u8; 32]>,
+        newly_exempt_uuid_digests: Vec<[u8; 32]>,
+        dedup_hit_uuid_digests: Vec<[u8; 32]>,
         seen_exempt_artifacts: BTreeSet<String>,
         exempted_artifact_bytes: usize,
+        seen_dedup_hit_artifacts: BTreeSet<[u8; 32]>,
+        newly_exempt_artifact_digests: Vec<[u8; 32]>,
+        dedup_hit_artifact_digests: Vec<[u8; 32]>,
         seen_exempt_tokens: BTreeSet<String>,
     }
 
     impl<'a> EntropyAccounting<'a> {
         fn try_exempt_artifact(&mut self, key: &str, byte_len: usize) -> bool {
-            if self.seen_exempt_artifacts.contains(key) {
+            let digest = compute_exempt_token_digest(EXEMPT_KIND_ARTIFACT, key.as_bytes());
+            if self.seen_exempt_artifacts.contains(key)
+                || self.seen_dedup_hit_artifacts.contains(&digest)
+            {
                 return true;
             }
-            if self.seen_exempt_artifacts.len() < self.effective_artifact_cap
-                && self.exempted_artifact_bytes.saturating_add(byte_len)
-                    <= self.remaining_artifact_bytes
+            // R1-03: Cap combined novel + LRU-hit distinct artifacts strictly at
+            // `MAX_EXEMPT_ARTIFACTS_PER_REQUEST` (4) per request.
+            if self.seen_exempt_artifacts.len() + self.seen_dedup_hit_artifacts.len()
+                >= MAX_EXEMPT_ARTIFACTS_PER_REQUEST
             {
-                self.seen_exempt_artifacts.insert(key.to_string());
-                self.exempted_artifact_bytes =
-                    self.exempted_artifact_bytes.saturating_add(byte_len);
-                true
-            } else {
-                false
+                return false;
+            }
+            let lru_hit = self.dedup_lru.is_some_and(|lru| lru.contains(&digest));
+            let step = exempt_dedup_quota_step(
+                false,
+                true,
+                lru_hit,
+                byte_len as u64,
+                self.seen_exempt_artifacts.len() as u64,
+                self.exempted_artifact_bytes as u64,
+                self.effective_artifact_cap as u64,
+                self.remaining_artifact_bytes as u64,
+                0,
+                u64::MAX,
+            );
+            match step.decision {
+                ExemptDedupDecision::ExemptHitZeroQuota => {
+                    self.seen_dedup_hit_artifacts.insert(digest);
+                    self.dedup_hit_artifact_digests.push(digest);
+                    true
+                }
+                ExemptDedupDecision::ExemptNovelCharged => {
+                    self.seen_exempt_artifacts.insert(key.to_string());
+                    self.exempted_artifact_bytes =
+                        self.exempted_artifact_bytes.saturating_add(byte_len);
+                    self.newly_exempt_artifact_digests.push(digest);
+                    true
+                }
+                ExemptDedupDecision::ChargeCovertEntropy | ExemptDedupDecision::DeniedLocked => {
+                    false
+                }
+            }
+        }
+
+        fn try_exempt_uuid(&mut self, f: &str) -> bool {
+            let digest = compute_exempt_token_digest(EXEMPT_KIND_UUID, f.as_bytes());
+            if self.seen_exempt_uuids.contains(f) || self.seen_dedup_hit_uuids.contains(&digest) {
+                return true;
+            }
+            // R1-03: Cap combined novel + LRU-hit distinct UUID/ULIDs strictly at
+            // `MAX_EXEMPT_UUIDS_PER_REQUEST` (4) per request.
+            if self.seen_exempt_uuids.len() + self.seen_dedup_hit_uuids.len()
+                >= MAX_EXEMPT_UUIDS_PER_REQUEST
+            {
+                return false;
+            }
+            let lru_hit = self.dedup_lru.is_some_and(|lru| lru.contains(&digest));
+            let step = exempt_dedup_quota_step(
+                false,
+                true,
+                lru_hit,
+                f.len() as u64,
+                self.seen_exempt_uuids.len() as u64,
+                self.exempted_uuid_bytes as u64,
+                self.effective_uuid_cap as u64,
+                self.remaining_uuid_bytes as u64,
+                0,
+                u64::MAX,
+            );
+            match step.decision {
+                ExemptDedupDecision::ExemptHitZeroQuota => {
+                    self.seen_dedup_hit_uuids.insert(digest);
+                    self.dedup_hit_uuid_digests.push(digest);
+                    true
+                }
+                ExemptDedupDecision::ExemptNovelCharged => {
+                    if self.seen_exempt_tokens.len() < MAX_EXEMPT_TOKENS_PER_REQUEST {
+                        self.seen_exempt_uuids.insert(f.to_string());
+                        self.exempted_uuid_bytes = self.exempted_uuid_bytes.saturating_add(f.len());
+                        self.seen_exempt_tokens.insert(f.to_string());
+                        self.newly_exempt_uuid_digests.push(digest);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ExemptDedupDecision::ChargeCovertEntropy | ExemptDedupDecision::DeniedLocked => {
+                    false
+                }
             }
         }
 
@@ -2360,17 +2488,7 @@ pub fn analyze_stealth_with_budgets(
             }
             if is_benign_structured_token(f) {
                 if is_rfc4122_uuid(f) || is_crockford_ulid(f) {
-                    if self.seen_exempt_uuids.contains(f) {
-                        return;
-                    }
-                    if self.seen_exempt_uuids.len() < self.effective_uuid_cap
-                        && self.exempted_uuid_bytes.saturating_add(f.len())
-                            <= self.remaining_uuid_bytes
-                        && self.seen_exempt_tokens.len() < MAX_EXEMPT_TOKENS_PER_REQUEST
-                    {
-                        self.seen_exempt_uuids.insert(f.to_string());
-                        self.exempted_uuid_bytes = self.exempted_uuid_bytes.saturating_add(f.len());
-                        self.seen_exempt_tokens.insert(f.to_string());
+                    if self.try_exempt_uuid(f) {
                         return;
                     }
                 } else if self.try_exempt_token(f) {
@@ -2403,12 +2521,19 @@ pub fn analyze_stealth_with_budgets(
         remaining_artifact_bytes,
         effective_uuid_cap,
         remaining_uuid_bytes,
+        dedup_lru,
         total_bits: 0.0,
         high_entropy_bytes: 0,
         seen_exempt_uuids: BTreeSet::new(),
         exempted_uuid_bytes: 0,
+        seen_dedup_hit_uuids: BTreeSet::new(),
+        newly_exempt_uuid_digests: Vec::new(),
+        dedup_hit_uuid_digests: Vec::new(),
         seen_exempt_artifacts: BTreeSet::new(),
         exempted_artifact_bytes: 0,
+        seen_dedup_hit_artifacts: BTreeSet::new(),
+        newly_exempt_artifact_digests: Vec::new(),
+        dedup_hit_artifact_digests: Vec::new(),
         seen_exempt_tokens: BTreeSet::new(),
     };
 
@@ -2471,6 +2596,12 @@ pub fn analyze_stealth_with_budgets(
     let exempted_artifact_bytes = acc.exempted_artifact_bytes;
     let exempted_uuid_count = acc.seen_exempt_uuids.len();
     let exempted_uuid_bytes = acc.exempted_uuid_bytes;
+    let dedup_hit_artifacts = acc.seen_dedup_hit_artifacts.len();
+    let dedup_hit_uuids = acc.seen_dedup_hit_uuids.len();
+    let newly_exempt_artifact_digests = acc.newly_exempt_artifact_digests;
+    let newly_exempt_uuid_digests = acc.newly_exempt_uuid_digests;
+    let dedup_hit_artifact_digests = acc.dedup_hit_artifact_digests;
+    let dedup_hit_uuid_digests = acc.dedup_hit_uuid_digests;
 
     // Account for dictionary / mnemonic / word-list steganography channels.
     let (stego_bits, stego_bytes) = dictionary_stego_entropy_bits(current_strings);
@@ -2489,6 +2620,12 @@ pub fn analyze_stealth_with_budgets(
                 exempted_artifact_bytes,
                 exempted_uuid_count,
                 exempted_uuid_bytes,
+                dedup_hit_artifacts,
+                dedup_hit_uuids,
+                newly_exempt_artifact_digests,
+                newly_exempt_uuid_digests,
+                dedup_hit_artifact_digests,
+                dedup_hit_uuid_digests,
             };
         }
     }
@@ -2543,6 +2680,12 @@ pub fn analyze_stealth_with_budgets(
                     exempted_artifact_bytes,
                     exempted_uuid_count,
                     exempted_uuid_bytes,
+                    dedup_hit_artifacts,
+                    dedup_hit_uuids,
+                    newly_exempt_artifact_digests,
+                    newly_exempt_uuid_digests,
+                    dedup_hit_artifact_digests,
+                    dedup_hit_uuid_digests,
                 };
             }
 
@@ -2557,6 +2700,12 @@ pub fn analyze_stealth_with_budgets(
                     exempted_artifact_bytes,
                     exempted_uuid_count,
                     exempted_uuid_bytes,
+                    dedup_hit_artifacts,
+                    dedup_hit_uuids,
+                    newly_exempt_artifact_digests,
+                    newly_exempt_uuid_digests,
+                    dedup_hit_artifact_digests,
+                    dedup_hit_uuid_digests,
                 };
             }
         }
@@ -2571,6 +2720,12 @@ pub fn analyze_stealth_with_budgets(
         exempted_artifact_bytes,
         exempted_uuid_count,
         exempted_uuid_bytes,
+        dedup_hit_artifacts,
+        dedup_hit_uuids,
+        newly_exempt_artifact_digests,
+        newly_exempt_uuid_digests,
+        dedup_hit_artifact_digests,
+        dedup_hit_uuid_digests,
     }
 }
 
