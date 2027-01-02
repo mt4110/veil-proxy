@@ -796,6 +796,7 @@ async fn run_q01_suite(
             workload_id: "q01-workload".to_string(),
             inspect_responses: true,
             tls: UpstreamTlsConfig::default(),
+            ..Default::default()
         },
         scanner,
         CredentialBroker::new(),
@@ -832,6 +833,7 @@ async fn run_q01_suite(
             workload_id: "q01-declass".to_string(),
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
+            ..Default::default()
         },
         ScannerEngine::new(
             RuleProfile::GatewayStrict,
@@ -981,6 +983,7 @@ async fn run_q02_soak(
             workload_id: "q02-soak-workload".to_string(),
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
+            ..Default::default()
         },
         scanner,
         CredentialBroker::new(),

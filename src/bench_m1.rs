@@ -444,6 +444,7 @@ pub async fn run_m1_suite(work_dir: &Path, https_n: usize) -> Result<M1SuiteRepo
                 reject_redirects: true,
                 ..Default::default()
             },
+            ..Default::default()
         },
         scanner.clone(),
         CredentialBroker::new(),
@@ -654,6 +655,7 @@ pub async fn run_m1_suite(work_dir: &Path, https_n: usize) -> Result<M1SuiteRepo
                     reject_redirects: true,
                     ..Default::default()
                 },
+                ..Default::default()
             },
             scanner.clone(),
             CredentialBroker::new(),
@@ -770,6 +772,7 @@ pub async fn run_m1_suite(work_dir: &Path, https_n: usize) -> Result<M1SuiteRepo
                 reject_redirects: true,
                 ..Default::default()
             },
+            ..Default::default()
         },
         scanner,
         broker,

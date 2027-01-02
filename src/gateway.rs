@@ -20,9 +20,11 @@ use crate::capability::{classify_request_operation, CapabilityToken, CapabilityV
 use crate::declass::{ConstantRatePacer, DeclassificationPolicy};
 use crate::fabric::{FabricController, KillSwitchEvent};
 use crate::mcp::McpGate;
-use crate::persistence::{now_epoch_ms, sha256_hex, BudgetSnapshot, PersistentStateStore};
+use crate::persistence::{
+    now_epoch_ms, sha256_hex, BudgetPolicy, BudgetSnapshot, PersistentStateStore,
+};
 use crate::scanner::{ScanOutcome, ScannerEngine};
-use crate::stealth::analyze_stealth_with_budgets;
+use crate::stealth::analyze_stealth_with_budgets_and_dedup;
 use crate::strict_json::{
     looks_like_json_container, parse_strict_json, validate_http_request_headers, StrictJsonError,
     MAX_STRICT_JSON_DEPTH,
@@ -108,6 +110,7 @@ pub struct GatewayConfig {
     pub workload_id: String,
     pub inspect_responses: bool,
     pub tls: UpstreamTlsConfig,
+    pub budget_policy: BudgetPolicy,
 }
 
 impl Default for GatewayConfig {
@@ -122,6 +125,7 @@ impl Default for GatewayConfig {
             workload_id: "default-workload".to_string(),
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
+            budget_policy: BudgetPolicy::default(),
         }
     }
 }
@@ -510,10 +514,12 @@ pub async fn spawn_gateway_with_handoff(
                     break;
                 }
             }
-            // Flush & sync WAL BEFORE transferring the listening FD so the replacement process
-            // observes 100% of stealth windows, taint digests, and exfiltration budgets.
+            // Flush & sync WAL and release exclusive WAL flock BEFORE transferring the listening FD
+            // so the replacement process observes 100% of stealth windows, taint digests, and
+            // exfiltration budgets without WAL lock contention.
             if let Ok(mut store) = state_clone.store.lock() {
                 let _ = store.flush_and_sync();
+                store.release_lock_for_handoff();
             }
             let std_res = listener
                 .into_std()
@@ -951,7 +957,14 @@ async fn handle_request(
 
     // 5. Stealth split reconstruction + persistent exfiltration budget
     let budget_snapshot = if state.config.enable_stealth_and_budget {
-        let (prior_window, rem_artifact_count, rem_artifact_bytes, rem_uuid_count, rem_uuid_bytes) = {
+        let (
+            prior_window,
+            rem_artifact_count,
+            rem_artifact_bytes,
+            rem_uuid_count,
+            rem_uuid_bytes,
+            dedup_lru,
+        ) = {
             let store = state.store.lock().unwrap();
             let win = store.window_for(&state.config.workload_id, &state.config.upstream_id);
             let (rc, rb) = store.remaining_exempt_artifact_budget(
@@ -960,14 +973,16 @@ async fn handle_request(
             );
             let (uc, ub) = store
                 .remaining_exempt_uuid_budget(&state.config.workload_id, &state.config.upstream_id);
-            (win, rc, rb, uc, ub)
+            let lru =
+                store.exempt_dedup_lru_for(&state.config.workload_id, &state.config.upstream_id);
+            (win, rc, rb, uc, ub, lru)
         };
 
         let mut inspect_strings = extracted_strings.clone();
         if path_and_query.contains('?') {
             inspect_strings.push(path_and_query.clone());
         }
-        let analysis = analyze_stealth_with_budgets(
+        let analysis = analyze_stealth_with_budgets_and_dedup(
             &state.scanner,
             &inspect_strings,
             &prior_window,
@@ -975,6 +990,7 @@ async fn handle_request(
             rem_artifact_bytes,
             rem_uuid_count,
             rem_uuid_bytes,
+            dedup_lru.as_ref(),
         );
 
         if let Some(hit) = analysis.hit {
@@ -989,9 +1005,20 @@ async fn handle_request(
             ));
         }
 
+        let mut newly_exempt_digests = Vec::with_capacity(
+            analysis.newly_exempt_artifact_digests.len() + analysis.newly_exempt_uuid_digests.len(),
+        );
+        newly_exempt_digests.extend_from_slice(&analysis.newly_exempt_artifact_digests);
+        newly_exempt_digests.extend_from_slice(&analysis.newly_exempt_uuid_digests);
+        let mut dedup_hit_digests = Vec::with_capacity(
+            analysis.dedup_hit_artifact_digests.len() + analysis.dedup_hit_uuid_digests.len(),
+        );
+        dedup_hit_digests.extend_from_slice(&analysis.dedup_hit_artifact_digests);
+        dedup_hit_digests.extend_from_slice(&analysis.dedup_hit_uuid_digests);
+
         let budget_res = {
             let mut store = state.store.lock().unwrap();
-            store.evaluate_and_charge_budget_with_exemptions(
+            store.evaluate_and_charge_budget_with_dedup(
                 &state.config.workload_id,
                 &state.config.upstream_id,
                 now_ms,
@@ -1003,6 +1030,8 @@ async fn handle_request(
                 analysis.exempted_uuid_count as u64,
                 analysis.exempted_uuid_bytes as u64,
                 &analysis.extracted_fragments,
+                &newly_exempt_digests,
+                &dedup_hit_digests,
             )
         };
 

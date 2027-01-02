@@ -15,7 +15,7 @@
 | `src/mcp.rs` | MCP JSON-RPC 2.0 ゲート（`tools/list` 正規化 SHA-256 永続ピン留めによる Rug Pull 阻止、Tool Poisoning / 不可視 Unicode 検知、`tools/call` ContextLeak・破壊 SQL/RLS バイパス遮断、応答 DLP・カナリア検査） |
 | `src/config.rs` | 外部 TOML 設定ローダ（loopback 限定・非 HTTPS 外部上流拒否・秘密は環境変数名参照のみ） |
 | `src/stealth.rs` | ステルス分割・難読化復元エンジン（スライディング窓連結、URL / Base64 / Base32 / Hex 再帰デコード、>128B／区切り文字付き暗号文の連続エンコードラン抽出・Shannon エントロピー課金、Lv 64 実ワークロード FP=0.000% 校正・文脈検証＆構造検証済みアーティファクト／UUID・ULID のクロスリクエスト上限管理） |
-| `src/persistence.rs` | Append-Only ハッシュ連鎖 WAL によるクロスセッション永続来歴（ファイル SHA-256 汚染追跡）、持ち出し帯域予算・アーティファクト／UUID 免除クォータの同期永続化・永続ロック、および電源断・`SIGKILL` 末尾破損の原子的復旧（`wal-recover`） |
+| `src/persistence.rs` | Append-Only ハッシュ連鎖 WAL によるクロスセッション永続来歴（ファイル SHA-256 汚染追跡）、持ち出し帯域予算・アーティファクト／UUID 免除クォータの同期永続化・永続ロック、O(1) 有界 LRU 重複除外（既免除ダイジェスト再送のクォータ非消費化・秘密平文非保持）、Ed25519 署名付き監査済ロック解除（`sign-unlock-grant` / `unlock-destination`）、および電源断・`SIGKILL` 末尾破損の原子的復旧（`wal-recover`） |
 | `src/broker.rs` | Credential Brokering（エージェント環境変数へ生秘密を渡さずダミー／ハンドルのみ配置し、許可宛先への送信直前に認証ヘッダを注入） |
 | `src/amnesia.rs` | `XChaCha20-Poly1305` 暗号化一時領域とセッション終了時の鍵ゼロ化・破棄（`revoked_confirmed`） |
 | `src/anchor.rs` | Anti-ESR プロキシ入出力 Ed25519 ハッシュ連鎖署名と 3/4 BFT クォーラムアンカー検証（正常 `PASS` / 改ざん・不正中継 `FAIL` / アンカー欠落 `UNKNOWN`） |
@@ -111,6 +111,27 @@ cargo run --release -- launchd validate-daemon-pack --dir ./dist/system-daemon-p
 
 # 電源断・SIGKILL 後の WAL 末尾破損の監査と原子的復旧（中間改ざんは Fail-Closed）
 cargo run --release -- wal-recover --state-dir ./veil-proxy-state --json
+
+# 誤ロック時の運用救済（Ed25519 署名付きグラント生成＆監査付きロック解除・無署名/改ざん/リプレイは Fail-Closed 拒否）
+cargo run --release -- sign-unlock-grant \
+  --state-dir ./veil-proxy-state \
+  --config ./veil-proxy.toml \
+  --workload-id home-hub \
+  --destination https://api.example.com \
+  --grant-id unlock-001 \
+  --reason "verified-false-lock-recovery" \
+  --key-id hub-unlock-k1 \
+  --secret-key ./unlock.sk.hex \
+  --ttl-secs 300 \
+  --out ./unlock-grant.json --json
+cargo run --release -- unlock-destination \
+  --state-dir ./veil-proxy-state \
+  --config ./veil-proxy.toml \
+  --grant ./unlock-grant.json \
+  --public-key ./unlock.pk.hex --json
+
+# 設定・権限・[persistence] クォータ緩和警告の自己診断
+cargo run --release -- doctor --config ./veil-proxy.toml --json
 ```
 
 ## 検証コマンド

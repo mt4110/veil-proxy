@@ -17,7 +17,7 @@ use crate::lv13_deception::LureCanaryBridge;
 use crate::mcp::McpGate;
 use crate::memory_pin::{MemoryPolicyGuard, PolicyPinManifest};
 use crate::os_policy::OsDefensePolicyV1;
-use crate::persistence::{BudgetPolicy, PersistentStateStore};
+use crate::persistence::PersistentStateStore;
 use crate::scanner::ScannerEngine;
 use anyhow::{anyhow, Result};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -240,8 +240,11 @@ pub fn build_live_serve_gateway(
         file_cfg.dlp.max_json_depth,
         Duration::from_millis(file_cfg.dlp.scan_timeout_ms),
     )?;
-    let store =
-        PersistentStateStore::open(&file_cfg.persistence.state_dir, BudgetPolicy::default())?;
+    let (budget_policy, budget_warnings) = file_cfg.persistence.effective_budget_policy();
+    for warn in &budget_warnings {
+        eprintln!("[veil-proxy] WARN: {warn}");
+    }
+    let store = PersistentStateStore::open(&file_cfg.persistence.state_dir, budget_policy)?;
     let chain = AntiEsrChain::new("0".repeat(64))?;
     let mcp_gate = if mcp_cfg.enabled {
         Some(Arc::new(McpGate::open(mcp_cfg)?))

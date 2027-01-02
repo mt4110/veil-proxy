@@ -357,6 +357,7 @@ pub async fn run_lv8_m1_fabric_suite(
             reject_redirects: true,
             ..UpstreamTlsConfig::default()
         },
+        ..Default::default()
     };
     let gw_state_f01 = GatewayState::with_fabric(
         gw_cfg_f01,
@@ -543,6 +544,7 @@ pub async fn run_lv8_m1_fabric_suite(
             reject_redirects: true,
             ..UpstreamTlsConfig::default()
         },
+        ..Default::default()
     };
     let ctrl_gw = spawn_gateway(GatewayState::with_fabric(
         ctrl_cfg,
@@ -597,6 +599,7 @@ pub async fn run_lv8_m1_fabric_suite(
             reject_redirects: true,
             ..UpstreamTlsConfig::default()
         },
+        ..Default::default()
     };
     let after_gw = spawn_gateway(GatewayState::with_fabric(
         after_cfg,

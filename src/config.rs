@@ -10,6 +10,7 @@
 use crate::broker::{BrokerEntry, CredentialBroker};
 use crate::gateway::{GatewayConfig, UpstreamTlsConfig};
 use crate::mcp::{McpGateConfig, DEFAULT_MAX_TOOL_ARGS_BYTES};
+use crate::persistence::BudgetPolicy;
 use crate::scanner::{
     RuleProfile, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH, DEFAULT_SCAN_TIMEOUT_MS,
 };
@@ -20,6 +21,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use veil_formal_model::{clamp_persistence_u64, PersistenceBudgetLimits};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProxyConfigFile {
@@ -137,6 +139,18 @@ pub struct PersistenceSection {
     pub state_dir: PathBuf,
     #[serde(default = "default_true")]
     pub enable_stealth_and_budget: bool,
+    #[serde(default)]
+    pub exempt_dedup_lru_capacity: Option<u64>,
+    #[serde(default)]
+    pub persistent_max_exempt_artifacts: Option<u64>,
+    #[serde(default)]
+    pub persistent_max_exempt_artifact_bytes: Option<u64>,
+    #[serde(default)]
+    pub persistent_max_exempt_uuids: Option<u64>,
+    #[serde(default)]
+    pub persistent_max_exempt_uuid_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_wal_entries: Option<u64>,
 }
 
 impl Default for PersistenceSection {
@@ -144,7 +158,101 @@ impl Default for PersistenceSection {
         Self {
             state_dir: PathBuf::from("./veil-proxy-state"),
             enable_stealth_and_budget: true,
+            exempt_dedup_lru_capacity: None,
+            persistent_max_exempt_artifacts: None,
+            persistent_max_exempt_artifact_bytes: None,
+            persistent_max_exempt_uuids: None,
+            persistent_max_exempt_uuid_bytes: None,
+            max_wal_entries: None,
         }
+    }
+}
+
+impl PersistenceSection {
+    /// Resolve clamped `[persistence]` TOML budget overrides into a safe `BudgetPolicy`,
+    /// returning human-readable warnings whenever any field was clamped or relaxed above
+    /// its secure default.
+    pub fn effective_budget_policy(&self) -> (BudgetPolicy, Vec<String>) {
+        let mut policy = BudgetPolicy::default();
+        let mut warnings = Vec::new();
+
+        let mut apply_clamped = |name: &str,
+                                 opt: Option<u64>,
+                                 default: u64,
+                                 min: u64,
+                                 max: u64|
+         -> Option<u64> {
+            let raw = opt?;
+            let (effective, was_clamped) = clamp_persistence_u64(raw, min, max);
+            if was_clamped {
+                warnings.push(format!(
+                        "persistence.{name}={raw} clamped to safe range {min}..={max} (effective={effective})"
+                    ));
+            }
+            if effective > default {
+                warnings.push(format!(
+                    "persistence.{name}={effective} relaxed above secure default {default}"
+                ));
+            }
+            Some(effective)
+        };
+
+        if let Some(v) = apply_clamped(
+            "exempt_dedup_lru_capacity",
+            self.exempt_dedup_lru_capacity,
+            PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_DEFAULT,
+            PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_MIN,
+            PersistenceBudgetLimits::EXEMPT_DEDUP_LRU_CAP_MAX,
+        ) {
+            policy.exempt_dedup_lru_capacity = v as usize;
+        }
+        if let Some(v) = apply_clamped(
+            "persistent_max_exempt_artifacts",
+            self.persistent_max_exempt_artifacts,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_DEFAULT,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACTS_MAX,
+        ) {
+            policy.persistent_max_exempt_artifacts = v;
+        }
+        if let Some(v) = apply_clamped(
+            "persistent_max_exempt_artifact_bytes",
+            self.persistent_max_exempt_artifact_bytes,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACT_BYTES_DEFAULT,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACT_BYTES_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_ARTIFACT_BYTES_MAX,
+        ) {
+            policy.persistent_max_exempt_artifact_bytes = v;
+        }
+        if let Some(v) = apply_clamped(
+            "persistent_max_exempt_uuids",
+            self.persistent_max_exempt_uuids,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUIDS_DEFAULT,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUIDS_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUIDS_MAX,
+        ) {
+            policy.persistent_max_exempt_uuids = v;
+        }
+        if let Some(v) = apply_clamped(
+            "persistent_max_exempt_uuid_bytes",
+            self.persistent_max_exempt_uuid_bytes,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUID_BYTES_DEFAULT,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUID_BYTES_MIN,
+            PersistenceBudgetLimits::MAX_EXEMPT_UUID_BYTES_MAX,
+        ) {
+            policy.persistent_max_exempt_uuid_bytes = v;
+        }
+        if let Some(v) = apply_clamped(
+            "max_wal_entries",
+            self.max_wal_entries,
+            PersistenceBudgetLimits::MAX_WAL_ENTRIES_DEFAULT,
+            PersistenceBudgetLimits::MAX_WAL_ENTRIES_MIN,
+            PersistenceBudgetLimits::MAX_WAL_ENTRIES_MAX,
+        ) {
+            policy.max_wal_entries = v as usize;
+        }
+
+        (policy, warnings)
     }
 }
 
@@ -308,6 +416,7 @@ impl ProxyConfigFile {
                 self.server.listen_addr
             ));
         }
+        crate::persistence::validate_target_workload_id(&self.server.workload_id)?;
         validate_upstream_url(
             &self.upstream.base_url,
             self.upstream.allow_insecure_http_loopback,
@@ -381,6 +490,8 @@ impl ProxyConfigFile {
             }
         }
 
+        let (budget_policy, _budget_warnings) = self.persistence.effective_budget_policy();
+
         let gw_cfg = GatewayConfig {
             listen_addr: self.server.listen_addr,
             upstream_base_url: self.upstream.base_url.trim_end_matches('/').to_string(),
@@ -396,6 +507,7 @@ impl ProxyConfigFile {
                 connect_timeout: Duration::from_millis(self.upstream.connect_timeout_ms),
                 request_timeout: Duration::from_millis(self.upstream.request_timeout_ms),
             },
+            budget_policy,
         };
 
         let mcp_cfg = McpGateConfig {
@@ -470,5 +582,74 @@ enabled = true
 "#;
         let parsed = ProxyConfigFile::parse_toml(good_https).unwrap();
         assert!(parsed.mcp.enabled);
+    }
+
+    #[test]
+    fn persistence_budget_toml_clamps_out_of_range_and_warns_on_relaxation() {
+        // Defaults produce zero warnings and keep exact secure defaults.
+        let default_toml = r#"
+[server]
+listen_addr = "127.0.0.1:18080"
+[upstream]
+base_url = "https://127.0.0.1:19443"
+"#;
+        let def_cfg = ProxyConfigFile::parse_toml(default_toml).unwrap();
+        let (def_pol, def_warns) = def_cfg.persistence.effective_budget_policy();
+        assert!(def_warns.is_empty());
+        assert_eq!(def_pol.exempt_dedup_lru_capacity, 256);
+        assert_eq!(def_pol.persistent_max_exempt_artifacts, 544);
+        assert_eq!(def_pol.persistent_max_exempt_artifact_bytes, 32_768);
+        assert_eq!(def_pol.persistent_max_exempt_uuids, 1_200);
+        assert_eq!(def_pol.persistent_max_exempt_uuid_bytes, 45_056);
+        assert_eq!(def_pol.max_wal_entries, 4_096);
+
+        // Stricter-than-default values within range produce zero warnings.
+        let strict_toml = r#"
+[server]
+listen_addr = "127.0.0.1:18080"
+[upstream]
+base_url = "https://127.0.0.1:19443"
+[persistence]
+exempt_dedup_lru_capacity = 0
+persistent_max_exempt_artifacts = 128
+persistent_max_exempt_artifact_bytes = 8192
+persistent_max_exempt_uuids = 256
+persistent_max_exempt_uuid_bytes = 16384
+max_wal_entries = 1024
+"#;
+        let strict_cfg = ProxyConfigFile::parse_toml(strict_toml).unwrap();
+        let (strict_pol, strict_warns) = strict_cfg.persistence.effective_budget_policy();
+        assert!(strict_warns.is_empty());
+        assert_eq!(strict_pol.exempt_dedup_lru_capacity, 0);
+        assert_eq!(strict_pol.persistent_max_exempt_artifacts, 128);
+        assert_eq!(strict_pol.max_wal_entries, 1024);
+
+        // Extreme values clamp into safe upper/lower bounds and emit warnings; plumbed into GatewayConfig.
+        let extreme_toml = r#"
+[server]
+listen_addr = "127.0.0.1:18080"
+[upstream]
+base_url = "https://127.0.0.1:19443"
+[persistence]
+exempt_dedup_lru_capacity = 999999
+persistent_max_exempt_artifacts = 1
+persistent_max_exempt_artifact_bytes = 9999999
+persistent_max_exempt_uuids = 999999
+persistent_max_exempt_uuid_bytes = 10
+max_wal_entries = 999999
+"#;
+        let ext_cfg = ProxyConfigFile::parse_toml(extreme_toml).unwrap();
+        let (ext_pol, ext_warns) = ext_cfg.persistence.effective_budget_policy();
+        assert_eq!(ext_pol.exempt_dedup_lru_capacity, 4_096);
+        assert_eq!(ext_pol.persistent_max_exempt_artifacts, 64);
+        assert_eq!(ext_pol.persistent_max_exempt_artifact_bytes, 262_144);
+        assert_eq!(ext_pol.persistent_max_exempt_uuids, 8_192);
+        assert_eq!(ext_pol.persistent_max_exempt_uuid_bytes, 4_096);
+        assert_eq!(ext_pol.max_wal_entries, 65_536);
+        assert!(ext_warns.iter().any(|w| w.contains("clamped")));
+        assert!(ext_warns.iter().any(|w| w.contains("relaxed")));
+
+        let (gw_cfg, _, _) = ext_cfg.into_runtime_parts().unwrap();
+        assert_eq!(gw_cfg.budget_policy, ext_pol);
     }
 }

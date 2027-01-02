@@ -903,6 +903,7 @@ pub async fn run_lv13_deception_suite(opts: &Lv13DeceptionOptions) -> Result<Lv1
             workload_id: "lv13-vulnerable-agent".to_string(),
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
+            ..Default::default()
         },
         scanner,
         broker,

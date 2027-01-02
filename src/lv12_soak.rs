@@ -342,6 +342,7 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
             workload_id: "lv12-soak-agent".to_string(),
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
+            ..Default::default()
         },
         scanner,
         CredentialBroker::new(),
@@ -653,6 +654,7 @@ pub async fn run_lv12_soak_suite(opts: &Lv12SoakOptions) -> Result<Lv12SoakRepor
             workload_id: "lv12-soak-agent".to_string(),
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
+            ..Default::default()
         },
         restarted_scanner,
         CredentialBroker::new(),
