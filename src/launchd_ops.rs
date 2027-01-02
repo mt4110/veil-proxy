@@ -377,7 +377,7 @@ pub fn render_launchd_plist(spec: &LaunchdProfileSpec) -> Result<String> {
             "    <key>SuccessfulExit</key><false/>\n",
             "  </dict>\n",
             "  <key>ThrottleInterval</key><integer>{throttle}</integer>\n",
-            "  <key>ProcessType</key><string>Background</string>\n",
+            "  <key>ProcessType</key><string>Standard</string>\n",
             "  <key>Sockets</key>\n",
             "  <dict>\n",
             "    <key>veil_proxy_http</key>\n",
@@ -4028,9 +4028,13 @@ mod tests {
                 );
             }
 
-            // 5. Invalid ProcessType
+            // 5. Invalid ProcessType (rendered plist uses Standard to avoid Background QoS/IOPOL_THROTTLE stalls)
+            assert!(
+                base_xml.contains("<key>ProcessType</key><string>Standard</string>"),
+                "{domain:?}: rendered plist must use ProcessType=Standard for inline proxy latency/WAL durability"
+            );
             let bad_pt = base_xml.replacen(
-                "<key>ProcessType</key><string>Background</string>",
+                "<key>ProcessType</key><string>Standard</string>",
                 "<key>ProcessType</key><string>Realtime</string>",
                 1,
             );
