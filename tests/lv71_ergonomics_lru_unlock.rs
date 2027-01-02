@@ -91,6 +91,7 @@ async fn lv71_lru_dedup_5000_repeated_git_sha_zero_fp_and_single_quota_charge() 
             require_json: true,
             enable_stealth_and_budget: true,
             workload_id: workload.to_string(),
+            allow_synthetic_clock_for_tests: true,
             ..Default::default()
         },
         build_scanner(),
@@ -187,6 +188,7 @@ async fn lv71_545_distinct_forged_git_shas_irreversibly_lock_on_545th() {
             require_json: true,
             enable_stealth_and_budget: true,
             workload_id: workload.to_string(),
+            allow_synthetic_clock_for_tests: true,
             ..Default::default()
         },
         build_scanner(),
@@ -377,6 +379,7 @@ async fn lv71_uuid_dedup_500_repeats_consumes_single_uuid_quota() {
             require_json: true,
             enable_stealth_and_budget: true,
             workload_id: workload.to_string(),
+            allow_synthetic_clock_for_tests: true,
             ..Default::default()
         },
         build_scanner(),
@@ -492,6 +495,7 @@ async fn lv71_signed_unlock_destination_cli_e2e_and_all_fail_closed_negative_con
                 require_json: true,
                 enable_stealth_and_budget: true,
                 workload_id: workload.to_string(),
+                allow_synthetic_clock_for_tests: true,
                 ..Default::default()
             },
             build_scanner(),
@@ -919,6 +923,7 @@ async fn lv71_signed_unlock_destination_cli_e2e_and_all_fail_closed_negative_con
                 require_json: true,
                 enable_stealth_and_budget: true,
                 workload_id: workload.to_string(),
+                allow_synthetic_clock_for_tests: true,
                 ..Default::default()
             },
             build_scanner(),
@@ -935,7 +940,7 @@ async fn lv71_signed_unlock_destination_cli_e2e_and_all_fail_closed_negative_con
             gw.addr,
             "/v1/chat",
             r#"{"message":"benign request passes after audited unlock"}"#.to_string(),
-            5_000,
+            (now_unix + 2) * 1_000,
         )
         .await;
         assert_eq!(
@@ -946,7 +951,14 @@ async fn lv71_signed_unlock_destination_cli_e2e_and_all_fail_closed_negative_con
         // Re-lock destination and prove reusing `grant-cli-001` (even freshly re-signed to new WAL head!)
         // is STILL rejected because `grant_id` replay protection survived compaction & restart!
         let bare_blob = format!(r#"{{"blob":"{}"}}"#, synth_git_sha1(888));
-        let (st_relock, _) = post_json(&client, gw.addr, "/v1/exfil", bare_blob, 6_000).await;
+        let (st_relock, _) = post_json(
+            &client,
+            gw.addr,
+            "/v1/exfil",
+            bare_blob,
+            (now_unix + 3) * 1_000,
+        )
+        .await;
         assert_eq!(st_relock, 429);
 
         {
@@ -1090,6 +1102,7 @@ async fn r1_02_concurrent_toctou_exemption_quota_fails_closed_and_never_exceeds_
                 enable_stealth_and_budget: true,
                 workload_id: workload.to_string(),
                 budget_policy: policy.clone(),
+                allow_synthetic_clock_for_tests: true,
                 ..Default::default()
             },
             build_scanner(),
@@ -1268,6 +1281,7 @@ async fn r1_03_lru_hit_per_request_cap_at_4_and_burst_denied_does_not_mutate_lru
                 require_json: true,
                 enable_stealth_and_budget: true,
                 workload_id: workload.to_string(),
+                allow_synthetic_clock_for_tests: true,
                 ..Default::default()
             },
             build_scanner(),
@@ -1323,6 +1337,7 @@ async fn r1_03_lru_hit_per_request_cap_at_4_and_burst_denied_does_not_mutate_lru
                 require_json: true,
                 enable_stealth_and_budget: true,
                 workload_id: "r1-03-uuid-stuff-agent".to_string(),
+                allow_synthetic_clock_for_tests: true,
                 ..Default::default()
             },
             build_scanner(),
@@ -1531,7 +1546,15 @@ base_url = "https://127.0.0.1:19443"
 
     // Re-lock and perform unlock #2
     let (relock_res, _) = store
-        .evaluate_and_charge_budget(workload, dest, 2_000, 64, 40, 160, &["blob2".to_string()])
+        .evaluate_and_charge_budget(
+            workload,
+            dest,
+            (now_unix + 2) * 1_000,
+            64,
+            40,
+            160,
+            &["blob2".to_string()],
+        )
         .unwrap();
     assert!(relock_res.is_err());
     let grant2 = UnlockDestinationGrantV1::sign_new(

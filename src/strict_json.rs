@@ -193,6 +193,9 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
 /// Strictly parse JSON bytes, rejecting duplicate keys at any depth, nesting deeper than
 /// `max_depth`, invisible/control spoofing characters in keys, and trailing non-whitespace bytes.
 pub fn parse_strict_json(raw: &[u8], max_depth: usize) -> Result<Value, StrictJsonError> {
+    if !veil_formal_model::check_json_nesting_depth(raw, max_depth) {
+        return Err(StrictJsonError::DepthExceeded(max_depth));
+    }
     let mut de = serde_json::Deserializer::from_slice(raw);
     let seed = StrictValueSeed {
         remaining_depth: max_depth,

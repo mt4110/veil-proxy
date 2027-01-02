@@ -16,8 +16,8 @@ use veil_proxy::formal_model::{
     WalCorruptLineDisposition, WalPersistentViolation, MAX_WAL_BYTES,
 };
 use veil_proxy::persistence::{
-    recover_wal, sha256_hex, BudgetPolicy, PersistentStateStore, SensitivityLevel, TrustLevel,
-    WalSyncMode,
+    now_epoch_ms, recover_wal, sha256_hex, BudgetPolicy, PersistentStateStore, SensitivityLevel,
+    TrustLevel, WalSyncMode,
 };
 
 const SPLITMIX_BASE_SEED: u64 = 0x6161_5741_4C5F_F022;
@@ -199,6 +199,7 @@ fn build_seed_corpora() -> Vec<SeedCorpus> {
             });
         };
 
+        let base_ms = now_epoch_ms();
         let t1 = b"lv61-taint-secret-01".to_vec();
         store
             .record_taint(
@@ -216,7 +217,7 @@ fn build_seed_corpora() -> Vec<SeedCorpus> {
             .evaluate_and_charge_budget(
                 "agent-a",
                 "api.alpha.invalid",
-                1_000,
+                base_ms + 1_000,
                 64,
                 16,
                 48,
@@ -231,7 +232,7 @@ fn build_seed_corpora() -> Vec<SeedCorpus> {
             .evaluate_and_charge_budget(
                 "agent-a",
                 "api.alpha.invalid",
-                90_000,
+                base_ms + 90_000,
                 64,
                 18,
                 56,
@@ -247,7 +248,7 @@ fn build_seed_corpora() -> Vec<SeedCorpus> {
             .evaluate_and_charge_budget(
                 "agent-b",
                 "api.beta.invalid",
-                95_000,
+                base_ms + 95_000,
                 40,
                 8,
                 20,
@@ -282,6 +283,7 @@ fn build_seed_corpora() -> Vec<SeedCorpus> {
     // Corpus B: Sole CompactionSnapshot WAL (single line with locked destination + taint).
     {
         let dir = ScratchDir::new("seed-sole-snap");
+        let base_ms = now_epoch_ms();
         let mut store = PersistentStateStore::open(dir.path(), policy.clone()).unwrap();
         let t1 = b"lv61-sole-snap-secret".to_vec();
         store
@@ -297,7 +299,7 @@ fn build_seed_corpora() -> Vec<SeedCorpus> {
             .evaluate_and_charge_budget(
                 "agent-a",
                 "api.alpha.invalid",
-                1_000,
+                base_ms + 1_000,
                 64,
                 32,
                 120,
@@ -327,6 +329,7 @@ fn build_seed_corpora() -> Vec<SeedCorpus> {
     // Corpus C: Compacted snapshot followed by post-compaction records.
     {
         let dir = ScratchDir::new("seed-post-compact");
+        let base_ms = now_epoch_ms();
         let mut store = PersistentStateStore::open(dir.path(), policy.clone()).unwrap();
         let t1 = b"lv61-post-compact-secret-1".to_vec();
         store
@@ -342,7 +345,7 @@ fn build_seed_corpora() -> Vec<SeedCorpus> {
             .evaluate_and_charge_budget(
                 "agent-c",
                 "api.gamma.invalid",
-                1_000,
+                base_ms + 1_000,
                 64,
                 30,
                 110,
@@ -386,7 +389,15 @@ fn build_seed_corpora() -> Vec<SeedCorpus> {
         });
 
         let (post_locked_res, _) = store
-            .evaluate_and_charge_budget("agent-c", "api.gamma.invalid", 50_000, 16, 0, 0, &[])
+            .evaluate_and_charge_budget(
+                "agent-c",
+                "api.gamma.invalid",
+                base_ms + 50_000,
+                16,
+                0,
+                0,
+                &[],
+            )
             .unwrap();
         assert_eq!(
             post_locked_res.unwrap_err(),
@@ -765,7 +776,7 @@ fn prop_fuzz_persistent_locked_irreversible_across_crash_recovery_and_compaction
         let mut model_bytes: BTreeMap<(&str, &str), u64> = BTreeMap::new();
         let mut model_bits: BTreeMap<(&str, &str), u64> = BTreeMap::new();
         let mut model_chunks: BTreeMap<(&str, &str), u64> = BTreeMap::new();
-        let mut now_ms = 1_000u64;
+        let mut now_ms = now_epoch_ms().saturating_add(1_000);
 
         // Seed initial entry so seq >= 1 before any torn-tail simulation.
         store
@@ -956,6 +967,7 @@ fn prop_fuzz_wal_u64_max_seq_saturation_and_size_bounds() {
         let mut store = PersistentStateStore::open(dir.path(), policy.clone()).unwrap();
         assert_eq!(store.seq(), start_seq);
 
+        let base_ms = now_epoch_ms();
         for step in 0..k {
             if step + 1 == k {
                 // Trip persistent_locked right as seq hits u64::MAX!
@@ -963,7 +975,7 @@ fn prop_fuzz_wal_u64_max_seq_saturation_and_size_bounds() {
                     .evaluate_and_charge_budget(
                         "agent-sat",
                         "api.sat.invalid",
-                        1_000 + step * 1_000,
+                        base_ms + 1_000 + step * 1_000,
                         64,
                         32,
                         120,
@@ -999,7 +1011,15 @@ fn prop_fuzz_wal_u64_max_seq_saturation_and_size_bounds() {
             .to_string()
             .contains("WAL sequence overflow"));
         assert!(store
-            .evaluate_and_charge_budget("agent-sat", "api.sat.invalid", 99_000, 32, 0, 0, &[])
+            .evaluate_and_charge_budget(
+                "agent-sat",
+                "api.sat.invalid",
+                base_ms + 99_000,
+                32,
+                0,
+                0,
+                &[],
+            )
             .unwrap_err()
             .to_string()
             .contains("WAL sequence overflow"));

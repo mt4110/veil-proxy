@@ -618,6 +618,7 @@ async fn run_c07(work_dir: &Path) -> Result<C07Report> {
                 require_json: true,
                 enable_stealth_and_budget: true,
                 workload_id: format!("agent-c07-{idx}"),
+                allow_synthetic_clock_for_tests: true,
                 ..Default::default()
             },
             scanner.clone(),
@@ -685,6 +686,7 @@ async fn run_c07(work_dir: &Path) -> Result<C07Report> {
             require_json: true,
             enable_stealth_and_budget: true,
             workload_id: "agent-c07-lim".to_string(),
+            allow_synthetic_clock_for_tests: true,
             ..Default::default()
         },
         scanner,

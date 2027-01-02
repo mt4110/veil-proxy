@@ -9,7 +9,7 @@ use crate::gateway::{spawn_gateway, GatewayConfig, GatewayState, UpstreamTlsConf
 use crate::mcp::{McpGate, McpGateConfig};
 use crate::memory_pin::{MemoryPolicyGuard, PolicyPinManifest};
 use crate::os_policy::{EnforcementMode, OsDefensePolicyV1};
-use crate::persistence::{sha256_hex, BudgetPolicy, PersistentStateStore};
+use crate::persistence::{sha256_hex, BudgetPolicy, PersistentStateStore, MAX_WAL_BYTES};
 use crate::scanner::{
     RuleProfile, ScannerEngine, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH,
     DEFAULT_SCAN_TIMEOUT_MS,
@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use veil_formal_model::evaluate_wal_compaction_and_warning;
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -737,22 +738,101 @@ pub fn run_doctor(dir: &Path, config_override: Option<&Path>) -> Result<DoctorRe
         .as_ref()
         .map(|c| c.persistence.effective_budget_policy())
         .unwrap_or_else(|| (BudgetPolicy::default(), Vec::new()));
-    match PersistentStateStore::open(&state_dir, effective_budget) {
-        Ok(store) => checks.push(DoctorCheck {
-            id: "state_wal_ready".to_string(),
-            status: CheckStatus::Pass,
-            detail: format!(
-                "state WAL verified & writable ({} bytes)",
-                store.wal_file_bytes()
-            ),
-            remediation: None,
-        }),
+    let wal_path_candidate = state_dir.join("veil-proxy-state.wal.jsonl");
+    let mut wal_file_type_error: Option<String> = None;
+    let mut observed_wal_bytes = match fs::symlink_metadata(&wal_path_candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                wal_file_type_error = Some(format!(
+                    "WAL path {} is not a regular file (symlink or special file rejected fail-closed)",
+                    wal_path_candidate.display()
+                ));
+                0
+            } else {
+                meta.len()
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            wal_file_type_error = Some(format!(
+                "failed to stat WAL path {}: {e}",
+                wal_path_candidate.display()
+            ));
+            0
+        }
+    };
+    match PersistentStateStore::open(&state_dir, effective_budget.clone()) {
+        Ok(store) => {
+            observed_wal_bytes = store.wal_file_bytes();
+            checks.push(DoctorCheck {
+                id: "state_wal_ready".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!("state WAL verified & writable ({observed_wal_bytes} bytes)"),
+                remediation: None,
+            });
+        }
         Err(e) => checks.push(DoctorCheck {
             id: "state_wal_ready".to_string(),
             status: CheckStatus::Fail,
             detail: format!("state WAL error at {}: {e}", state_dir.display()),
             remediation: Some("Ensure state_dir is writable and WAL is untampered.".into()),
         }),
+    }
+
+    // 5a. WAL file size health against warning watermark and hard 64 MiB cap (Lv 81)
+    let wal_size_dec = evaluate_wal_compaction_and_warning(
+        0,
+        0,
+        observed_wal_bytes,
+        effective_budget.wal_compact_bytes,
+        effective_budget.wal_warn_bytes,
+        MAX_WAL_BYTES,
+    );
+    if let Some(err_detail) = wal_file_type_error {
+        checks.push(DoctorCheck {
+            id: "state_wal_size_healthy".to_string(),
+            status: CheckStatus::Fail,
+            detail: err_detail,
+            remediation: Some(
+                "Remove symlink or non-regular file at the WAL path and ensure state_dir holds only a regular WAL file."
+                    .into(),
+            ),
+        });
+    } else if wal_size_dec.hard_limit_exceeded {
+        checks.push(DoctorCheck {
+            id: "state_wal_size_healthy".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "WAL size {observed_wal_bytes} bytes exceeds hard limit {MAX_WAL_BYTES} bytes"
+            ),
+            remediation: Some(
+                "Inspect state_dir for unexpected WAL growth and compact/recover before restarting."
+                    .into(),
+            ),
+        });
+    } else if wal_size_dec.warn_high_watermark {
+        checks.push(DoctorCheck {
+            id: "state_wal_size_healthy".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "WAL size {observed_wal_bytes} bytes >= warning threshold {} bytes (hard limit {MAX_WAL_BYTES} bytes)",
+                effective_budget.wal_warn_bytes
+            ),
+            remediation: Some(
+                "Lower [persistence].wal_compact_bytes or compact the WAL to stay well below the 64 MiB hard cap."
+                    .into(),
+            ),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            id: "state_wal_size_healthy".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "WAL size {observed_wal_bytes} bytes within healthy budget (warn >= {} bytes, hard max {MAX_WAL_BYTES} bytes)",
+                effective_budget.wal_warn_bytes
+            ),
+            remediation: None,
+        });
     }
 
     // 5b. Persistence budget override posture (clamped or relaxed above secure defaults)
@@ -1589,6 +1669,43 @@ mod lv12_m1_tests {
         assert_eq!(
             resolve_doctor_workspace_dir(None, None),
             PathBuf::from("./veil-proxy-home")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2a_12_doctor_fails_closed_when_wal_path_is_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let init_dir = tmp.path().join("symlink-wal-ws");
+        let init_rep = run_init(&InitOptions {
+            dir: init_dir.clone(),
+            listen_addr: "127.0.0.1:18080".parse().unwrap(),
+            upstream_url: "https://api.openai.com".to_string(),
+            workload_id: "symlink-agent".to_string(),
+            force: false,
+        })
+        .unwrap();
+
+        let decoy_target = tmp.path().join("decoy-target.jsonl");
+        fs::write(&decoy_target, b"").unwrap();
+        let wal_path = init_dir.join("state").join("veil-proxy-state.wal.jsonl");
+        if wal_path.exists() {
+            fs::remove_file(&wal_path).unwrap();
+        }
+        std::os::unix::fs::symlink(&decoy_target, &wal_path).unwrap();
+
+        let cfg_path = PathBuf::from(&init_rep.config_path);
+        let doc = run_doctor(&init_dir, Some(&cfg_path)).unwrap();
+        assert!(!doc.healthy, "doctor must report unhealthy on symlink WAL");
+        let size_check = doc
+            .checks
+            .iter()
+            .find(|c| c.id == "state_wal_size_healthy")
+            .expect("state_wal_size_healthy check must exist");
+        assert_eq!(
+            size_check.status,
+            CheckStatus::Fail,
+            "state_wal_size_healthy must fail closed on symlink WAL: {size_check:?}"
         );
     }
 }

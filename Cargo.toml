@@ -1,6 +1,6 @@
 [package]
 name = "veil-proxy"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Resident pure-Rust DLP proxy with cross-session taint/budget tracking, stealth split reconstruction, credential brokering, ephemeral workspace amnesia, and Anti-ESR BFT anchoring"
 license = "MIT OR Apache-2.0"

@@ -302,6 +302,15 @@ impl ScannerEngine {
         let looks_like_json = trimmed.starts_with('{') || trimmed.starts_with('[');
 
         if require_json || looks_like_json {
+            if !veil_formal_model::check_json_nesting_depth(trimmed.as_bytes(), self.max_json_depth)
+            {
+                return (
+                    ScanOutcome::Incomplete {
+                        reason: format!("json_depth_exceeded:>{}", self.max_json_depth),
+                    },
+                    Vec::new(),
+                );
+            }
             match serde_json::from_str::<Value>(text) {
                 Ok(val) => {
                     if let Err(reason) =
@@ -508,5 +517,30 @@ mod tests {
             ScanOutcome::CompleteNoFinding,
             "64-hex digest ending in 09012345678 must not trigger pii.jp.phone.mobile"
         );
+    }
+
+    #[test]
+    fn r2b_05_scanner_enforces_formal_check_json_nesting_depth() {
+        let engine = ScannerEngine::new(
+            RuleProfile::GatewayStrict,
+            DEFAULT_MAX_BODY_BYTES,
+            4,
+            Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
+        )
+        .expect("scanner init");
+
+        // Depth 5 exceeds max_json_depth=4 and must fail closed as Incomplete before serde_json parsing.
+        let deep = "[[[[[1]]]]]";
+        let (outcome, extracted) = engine.scan_request_payload(deep.as_bytes(), true);
+        assert!(
+            matches!(outcome, ScanOutcome::Incomplete { ref reason } if reason.starts_with("json_depth_exceeded:")),
+            "expected Incomplete json_depth_exceeded, got {outcome:?}"
+        );
+        assert!(extracted.is_empty());
+
+        // Brackets inside quoted strings must NOT count toward nesting depth.
+        let quoted = r#"{"text":"[[[[[[[[[[deep-in-string]]]]]]]]]]"}"#;
+        let (ok_outcome, _) = engine.scan_request_payload(quoted.as_bytes(), true);
+        assert_eq!(ok_outcome, ScanOutcome::CompleteNoFinding);
     }
 }

@@ -21,7 +21,11 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use veil_formal_model::{clamp_persistence_u64, PersistenceBudgetLimits};
+use veil_formal_model::{
+    clamp_persistence_u64, PersistenceBudgetLimits, DEFAULT_WAL_COMPACT_BYTES,
+    DEFAULT_WAL_WARN_BYTES, MAX_WAL_COMPACT_BYTES, MAX_WAL_WARN_BYTES, MIN_WAL_COMPACT_BYTES,
+    MIN_WAL_WARN_BYTES,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProxyConfigFile {
@@ -151,6 +155,10 @@ pub struct PersistenceSection {
     pub persistent_max_exempt_uuid_bytes: Option<u64>,
     #[serde(default)]
     pub max_wal_entries: Option<u64>,
+    #[serde(default)]
+    pub wal_compact_bytes: Option<u64>,
+    #[serde(default)]
+    pub wal_warn_bytes: Option<u64>,
 }
 
 impl Default for PersistenceSection {
@@ -164,6 +172,8 @@ impl Default for PersistenceSection {
             persistent_max_exempt_uuids: None,
             persistent_max_exempt_uuid_bytes: None,
             max_wal_entries: None,
+            wal_compact_bytes: None,
+            wal_warn_bytes: None,
         }
     }
 }
@@ -250,6 +260,37 @@ impl PersistenceSection {
             PersistenceBudgetLimits::MAX_WAL_ENTRIES_MAX,
         ) {
             policy.max_wal_entries = v as usize;
+        }
+        if let Some(v) = apply_clamped(
+            "wal_compact_bytes",
+            self.wal_compact_bytes,
+            DEFAULT_WAL_COMPACT_BYTES,
+            MIN_WAL_COMPACT_BYTES,
+            MAX_WAL_COMPACT_BYTES,
+        ) {
+            policy.wal_compact_bytes = v;
+        }
+        if let Some(v) = apply_clamped(
+            "wal_warn_bytes",
+            self.wal_warn_bytes,
+            DEFAULT_WAL_WARN_BYTES,
+            MIN_WAL_WARN_BYTES,
+            MAX_WAL_WARN_BYTES,
+        ) {
+            policy.wal_warn_bytes = v;
+        }
+
+        let min_warn_for_compact = policy
+            .wal_compact_bytes
+            .saturating_add(64 * 1024)
+            .min(MAX_WAL_WARN_BYTES);
+        if policy.wal_warn_bytes < min_warn_for_compact {
+            let prev = policy.wal_warn_bytes;
+            policy.wal_warn_bytes = min_warn_for_compact;
+            warnings.push(format!(
+                "persistence.wal_warn_bytes={prev} raised to {min_warn_for_compact} to stay at least 64 KiB above wal_compact_bytes={}",
+                policy.wal_compact_bytes
+            ));
         }
 
         (policy, warnings)
@@ -508,6 +549,7 @@ impl ProxyConfigFile {
                 request_timeout: Duration::from_millis(self.upstream.request_timeout_ms),
             },
             budget_policy,
+            allow_synthetic_clock_for_tests: false,
         };
 
         let mcp_cfg = McpGateConfig {
@@ -602,6 +644,8 @@ base_url = "https://127.0.0.1:19443"
         assert_eq!(def_pol.persistent_max_exempt_uuids, 1_200);
         assert_eq!(def_pol.persistent_max_exempt_uuid_bytes, 45_056);
         assert_eq!(def_pol.max_wal_entries, 4_096);
+        assert_eq!(def_pol.wal_compact_bytes, DEFAULT_WAL_COMPACT_BYTES);
+        assert_eq!(def_pol.wal_warn_bytes, DEFAULT_WAL_WARN_BYTES);
 
         // Stricter-than-default values within range produce zero warnings.
         let strict_toml = r#"
@@ -616,6 +660,8 @@ persistent_max_exempt_artifact_bytes = 8192
 persistent_max_exempt_uuids = 256
 persistent_max_exempt_uuid_bytes = 16384
 max_wal_entries = 1024
+wal_compact_bytes = 131072
+wal_warn_bytes = 262144
 "#;
         let strict_cfg = ProxyConfigFile::parse_toml(strict_toml).unwrap();
         let (strict_pol, strict_warns) = strict_cfg.persistence.effective_budget_policy();
@@ -623,6 +669,8 @@ max_wal_entries = 1024
         assert_eq!(strict_pol.exempt_dedup_lru_capacity, 0);
         assert_eq!(strict_pol.persistent_max_exempt_artifacts, 128);
         assert_eq!(strict_pol.max_wal_entries, 1024);
+        assert_eq!(strict_pol.wal_compact_bytes, 131_072);
+        assert_eq!(strict_pol.wal_warn_bytes, 262_144);
 
         // Extreme values clamp into safe upper/lower bounds and emit warnings; plumbed into GatewayConfig.
         let extreme_toml = r#"
@@ -637,6 +685,8 @@ persistent_max_exempt_artifact_bytes = 9999999
 persistent_max_exempt_uuids = 999999
 persistent_max_exempt_uuid_bytes = 10
 max_wal_entries = 999999
+wal_compact_bytes = 999999999
+wal_warn_bytes = 100
 "#;
         let ext_cfg = ProxyConfigFile::parse_toml(extreme_toml).unwrap();
         let (ext_pol, ext_warns) = ext_cfg.persistence.effective_budget_policy();
@@ -646,10 +696,19 @@ max_wal_entries = 999999
         assert_eq!(ext_pol.persistent_max_exempt_uuids, 8_192);
         assert_eq!(ext_pol.persistent_max_exempt_uuid_bytes, 4_096);
         assert_eq!(ext_pol.max_wal_entries, 65_536);
+        assert_eq!(ext_pol.wal_compact_bytes, MAX_WAL_COMPACT_BYTES);
+        assert_eq!(ext_pol.wal_warn_bytes, MAX_WAL_COMPACT_BYTES + 64 * 1024);
         assert!(ext_warns.iter().any(|w| w.contains("clamped")));
         assert!(ext_warns.iter().any(|w| w.contains("relaxed")));
+        assert!(ext_warns
+            .iter()
+            .any(|w| w.contains("wal_warn_bytes") && w.contains("wal_compact_bytes")));
 
         let (gw_cfg, _, _) = ext_cfg.into_runtime_parts().unwrap();
         assert_eq!(gw_cfg.budget_policy, ext_pol);
+        assert!(
+            !gw_cfg.allow_synthetic_clock_for_tests,
+            "production TOML config must NEVER enable synthetic clock header"
+        );
     }
 }

@@ -19,7 +19,9 @@ use veil_proxy::declass::DeclassificationPolicy;
 use veil_proxy::memory_pin::{
     ContextTargetLayer, MemoryPolicyGuard, MemoryTrustTier, SignedMemoryRecord,
 };
-use veil_proxy::persistence::{BudgetPolicy, PersistentStateStore, SensitivityLevel, TrustLevel};
+use veil_proxy::persistence::{
+    now_epoch_ms, BudgetPolicy, PersistentStateStore, SensitivityLevel, TrustLevel,
+};
 use veil_proxy::strict_json::{
     parse_strict_json, validate_raw_http_head, StrictJsonError, MAX_STRICT_JSON_DEPTH,
 };
@@ -192,6 +194,7 @@ proptest! {
             ..BudgetPolicy::default()
         };
         let taint_bytes = b"prop_sensitive_artifact_payload";
+        let base_ms = now_epoch_ms();
         let expected_head: String;
         {
             let mut store = PersistentStateStore::open(dir.path(), policy.clone()).unwrap();
@@ -209,7 +212,7 @@ proptest! {
                     .evaluate_and_charge_budget(
                         "w",
                         "dst",
-                        1000 + (i as u64) * 10,
+                        base_ms + 1000 + (i as u64) * 10,
                         32,
                         entropy_per_req,
                         entropy_per_req * 4,
@@ -225,7 +228,7 @@ proptest! {
         let mut reopened = PersistentStateStore::open(dir.path(), policy).unwrap();
         prop_assert_eq!(reopened.head_hash(), expected_head);
         prop_assert!(reopened.check_taint(taint_bytes, &[]).is_some());
-        let snap = reopened.snapshot("w", "dst", 10_000);
+        let snap = reopened.snapshot("w", "dst", base_ms + 10_000);
         prop_assert_eq!(snap.total_requests, writes as u64);
         prop_assert_eq!(snap.persistent_entropy_bytes, (writes as u64) * entropy_per_req);
     }

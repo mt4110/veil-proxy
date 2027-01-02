@@ -575,6 +575,8 @@ enum Commands {
     WalRecover {
         #[arg(long)]
         state_dir: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -855,6 +857,7 @@ async fn main() -> Result<()> {
                             ..Default::default()
                         },
                         budget_policy: BudgetPolicy::default(),
+                        allow_synthetic_clock_for_tests: false,
                     },
                     scanner,
                     broker,
@@ -1630,9 +1633,20 @@ async fn main() -> Result<()> {
                 }
             }
         },
-        Commands::WalRecover { state_dir, json } => {
+        Commands::WalRecover {
+            state_dir,
+            config,
+            json,
+        } => {
+            let budget_policy = match config.as_deref() {
+                Some(cfg_path) => {
+                    let file_cfg = ProxyConfigFile::load_from_path(cfg_path)?;
+                    file_cfg.persistence.effective_budget_policy().0
+                }
+                None => BudgetPolicy::default(),
+            };
             let (_store, report) =
-                PersistentStateStore::open_with_recovery(&state_dir, BudgetPolicy::default())?;
+                PersistentStateStore::open_with_recovery(&state_dir, budget_policy)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -2030,8 +2044,36 @@ mod tests {
         ])
         .expect("parse wal-recover");
         match recover_cli.command {
-            Commands::WalRecover { state_dir, json } => {
+            Commands::WalRecover {
+                state_dir,
+                config,
+                json,
+            } => {
                 assert_eq!(state_dir, PathBuf::from("/tmp/veil-state"));
+                assert!(config.is_none());
+                assert!(json);
+            }
+            _ => panic!("unexpected command variant"),
+        }
+
+        let recover_with_cfg_cli = Cli::try_parse_from([
+            "veil-proxy",
+            "wal-recover",
+            "--state-dir",
+            "/tmp/veil-state",
+            "--config",
+            "/tmp/veil-proxy.toml",
+            "--json",
+        ])
+        .expect("parse wal-recover with --config");
+        match recover_with_cfg_cli.command {
+            Commands::WalRecover {
+                state_dir,
+                config,
+                json,
+            } => {
+                assert_eq!(state_dir, PathBuf::from("/tmp/veil-state"));
+                assert_eq!(config, Some(PathBuf::from("/tmp/veil-proxy.toml")));
                 assert!(json);
             }
             _ => panic!("unexpected command variant"),
