@@ -8,7 +8,9 @@
 //!   `wal_wal_size_allowed`, `wal_step_persistent_lock`, `clamp_persistence_u64`,
 //!   `SlabLruState`, `slab_lru_touch_front`, `slab_lru_insert_at_front`,
 //!   `slab_lru_evict_tail`, `slab_lru_trim_to_capacity`, `exempt_dedup_quota_step`,
-//!   `authorize_unlock_destination`), formally
+//!   `authorize_unlock_destination`, `evaluate_clock_step`,
+//!   `authorize_unlock_destination_with_clock_guard`, `evaluate_wal_compaction_and_warning`,
+//!   `evaluate_upstream_pool_conn`, `should_retry_upstream_transient`), formally
 //!   proven against symbolic byte/host/state inputs.
 //! - **Tier B — Policy Decision Specification Models** (13 Lv 8–13 harnesses): Pure state-machine
 //!   specifications verifying monotonicity, non-escalation, BFT quorum intersection, Aegis
@@ -1787,7 +1789,9 @@ pub fn slab_lru_walk_mru<K: Copy, F: FnMut(K)>(
     }
 }
 
-/// Direct production helper: searches active entries along the MRU chain for `key`.
+/// Formal-model & diagnostic helper: searches active entries along the MRU chain for `key`
+/// (linear-scan equivalent of `BoundedDigestLru`'s O(1) `HashMap<[u8; 32], usize>` lookup index,
+/// used by Kani proofs and verification harnesses).
 pub fn slab_lru_find_slot<K: PartialEq>(
     state: &SlabLruState,
     slots: &[LruSlabSlot<K>],
@@ -1985,6 +1989,200 @@ pub fn authorize_unlock_destination(input: UnlockAuthInput) -> UnlockAuthOutcome
     }
 }
 
+// === Lv 81 Multi-Day Clock Guard, WAL Byte-Threshold Compaction, and Upstream Pool Core ===
+
+/// Default tolerated backward NTP jitter in milliseconds (5 seconds).
+pub const DEFAULT_MAX_CLOCK_BACKWARD_JITTER_MS: u64 = 5_000;
+/// Default wall-vs-monotonic forward divergence threshold classifying legitimate sleep/wake (30s).
+pub const DEFAULT_SLEEP_WAKE_THRESHOLD_MS: u64 = 30_000;
+
+/// Default WAL byte-size auto-compaction trigger (16 MiB).
+pub const DEFAULT_WAL_COMPACT_BYTES: u64 = 16 * 1024 * 1024;
+/// Minimum configurable WAL byte-size auto-compaction threshold (64 KiB).
+pub const MIN_WAL_COMPACT_BYTES: u64 = 64 * 1024;
+/// Maximum configurable WAL byte-size auto-compaction threshold (32 MiB).
+pub const MAX_WAL_COMPACT_BYTES: u64 = 32 * 1024 * 1024;
+/// Default WAL byte-size high-watermark warning threshold (48 MiB).
+pub const DEFAULT_WAL_WARN_BYTES: u64 = 48 * 1024 * 1024;
+/// Minimum configurable WAL byte-size warning threshold (128 KiB).
+pub const MIN_WAL_WARN_BYTES: u64 = 128 * 1024;
+/// Maximum configurable WAL byte-size warning threshold (56 MiB).
+pub const MAX_WAL_WARN_BYTES: u64 = 56 * 1024 * 1024;
+
+/// Classification of a wall-clock vs monotonic-clock observation step (Lv 81).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockStepKind {
+    Normal,
+    SleepWakeForward,
+    MinorNtpJitter,
+    ClockRollbackAttack,
+}
+
+/// Pure decision outcome for `evaluate_clock_step` (Lv 81).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockStepOutcome {
+    pub kind: ClockStepKind,
+    pub effective_wall_ms: u64,
+    pub next_high_water_wall_ms: u64,
+    pub evict_upstream_pool: bool,
+    pub reject_fail_closed: bool,
+}
+
+/// Direct production helper: distinguishes legitimate forward sleep-wake jumps and minor NTP
+/// backward jitter from adversarial wall-clock rollback attacks (Lv 81).
+///
+/// Guarantees:
+/// - `effective_wall_ms >= prev_wall_ms.max(high_water_wall_ms)` ALWAYS (rollback or minor NTP
+///   jitter can never lower the effective clock or extend burst/grant TTLs).
+/// - Backward jumps exceeding `max_backward_jitter_ms` trigger `ClockRollbackAttack` with
+///   `reject_fail_closed = true` and `evict_upstream_pool = true`.
+/// - Legitimate forward sleep-wake jumps (`wall_delta > mono_delta + sleep_wake_threshold_ms`)
+///   trigger `SleepWakeForward` with `evict_upstream_pool = true` and `reject_fail_closed = false`.
+#[allow(clippy::too_many_arguments)]
+pub const fn evaluate_clock_step(
+    prev_wall_ms: u64,
+    prev_mono_ms: u64,
+    high_water_wall_ms: u64,
+    now_wall_ms: u64,
+    now_mono_ms: u64,
+    max_backward_jitter_ms: u64,
+    sleep_wake_threshold_ms: u64,
+) -> ClockStepOutcome {
+    let baseline_wall = if prev_wall_ms >= high_water_wall_ms {
+        prev_wall_ms
+    } else {
+        high_water_wall_ms
+    };
+    if now_wall_ms < baseline_wall {
+        let backward_ms = baseline_wall - now_wall_ms;
+        if backward_ms > max_backward_jitter_ms {
+            ClockStepOutcome {
+                kind: ClockStepKind::ClockRollbackAttack,
+                effective_wall_ms: baseline_wall,
+                next_high_water_wall_ms: baseline_wall,
+                evict_upstream_pool: true,
+                reject_fail_closed: true,
+            }
+        } else {
+            ClockStepOutcome {
+                kind: ClockStepKind::MinorNtpJitter,
+                effective_wall_ms: baseline_wall,
+                next_high_water_wall_ms: baseline_wall,
+                evict_upstream_pool: false,
+                reject_fail_closed: false,
+            }
+        }
+    } else {
+        let wall_delta = now_wall_ms.saturating_sub(prev_wall_ms);
+        let mono_delta = now_mono_ms.saturating_sub(prev_mono_ms);
+        if wall_delta > mono_delta.saturating_add(sleep_wake_threshold_ms) {
+            ClockStepOutcome {
+                kind: ClockStepKind::SleepWakeForward,
+                effective_wall_ms: now_wall_ms,
+                next_high_water_wall_ms: now_wall_ms,
+                evict_upstream_pool: true,
+                reject_fail_closed: false,
+            }
+        } else {
+            ClockStepOutcome {
+                kind: ClockStepKind::Normal,
+                effective_wall_ms: now_wall_ms,
+                next_high_water_wall_ms: now_wall_ms,
+                evict_upstream_pool: false,
+                reject_fail_closed: false,
+            }
+        }
+    }
+}
+
+/// Direct production helper: clock-guarded unlock authorization wrapper over
+/// `authorize_unlock_destination` (Lv 81).
+///
+/// Fails closed with `Err("unlock_clock_rollback_detected")` if `now_unix` rolled back beyond
+/// `max_backward_jitter_secs` relative to `wal_high_water_unix`. Otherwise evaluates the unlock
+/// grant at `effective_now_unix = now_unix.max(wal_high_water_unix)` so wall-clock rollback can
+/// never extend or resurrect an expired grant.
+pub fn authorize_unlock_destination_with_clock_guard(
+    input: UnlockAuthInput,
+    wal_high_water_unix: u64,
+    max_backward_jitter_secs: u64,
+) -> Result<UnlockAuthOutcome, &'static str> {
+    if input.now_unix.saturating_add(max_backward_jitter_secs) < wal_high_water_unix {
+        return Err("unlock_clock_rollback_detected");
+    }
+    let effective_now_unix = if input.now_unix >= wal_high_water_unix {
+        input.now_unix
+    } else {
+        wal_high_water_unix
+    };
+    Ok(authorize_unlock_destination(UnlockAuthInput {
+        now_unix: effective_now_unix,
+        ..input
+    }))
+}
+
+/// Byte-threshold and entry-threshold WAL compaction & warning verdict (Lv 81).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalSizeDecision {
+    pub should_compact: bool,
+    pub warn_high_watermark: bool,
+    pub hard_limit_exceeded: bool,
+}
+
+/// Direct production helper: evaluates WAL auto-compaction and size warning thresholds (Lv 81).
+pub const fn evaluate_wal_compaction_and_warning(
+    entries_since_compact: usize,
+    max_entries: usize,
+    current_bytes: u64,
+    compact_bytes_threshold: u64,
+    warn_bytes_threshold: u64,
+    hard_max_bytes: u64,
+) -> WalSizeDecision {
+    let hard_limit_exceeded = current_bytes > hard_max_bytes;
+    let should_compact = hard_limit_exceeded
+        || (max_entries > 0 && entries_since_compact >= max_entries)
+        || (compact_bytes_threshold > 0 && current_bytes >= compact_bytes_threshold);
+    let warn_high_watermark =
+        hard_limit_exceeded || (warn_bytes_threshold > 0 && current_bytes >= warn_bytes_threshold);
+    WalSizeDecision {
+        should_compact,
+        warn_high_watermark,
+        hard_limit_exceeded,
+    }
+}
+
+/// Direct production helper: returns `true` iff a pooled upstream connection is fresh enough
+/// to reuse (`!sleep_wake_evict && conn_age_ms < max_age_ms && conn_idle_ms < max_idle_ms`).
+pub const fn evaluate_upstream_pool_conn(
+    conn_age_ms: u64,
+    conn_idle_ms: u64,
+    max_age_ms: u64,
+    max_idle_ms: u64,
+    sleep_wake_evict: bool,
+) -> bool {
+    !sleep_wake_evict && conn_age_ms < max_age_ms && conn_idle_ms < max_idle_ms
+}
+
+/// Direct production helper: returns `true` iff a transient upstream error may be retried.
+/// Strictly `false` once the request was committed to the wire (`!before_request_committed`)
+/// or when `attempt >= min(max_retries, hard_max_retries)`.
+pub const fn should_retry_upstream_transient(
+    attempt: u8,
+    max_retries: u8,
+    before_request_committed: bool,
+    hard_max_retries: u8,
+) -> bool {
+    if !before_request_committed {
+        return false;
+    }
+    let effective_cap = if max_retries < hard_max_retries {
+        max_retries
+    } else {
+        hard_max_retries
+    };
+    attempt < effective_cap
+}
+
 #[cfg(any(kani, test))]
 fn assert_slab_lru_invariants<K: Copy + Eq + Default>(
     state: &SlabLruState,
@@ -2044,9 +2242,12 @@ fn assert_slab_lru_invariants<K: Copy + Eq + Default>(
 mod direct_prod_kani_proofs {
     use super::*;
 
-    /// Direct Production Proof 14: `validate_upstream_url_parts` ALWAYS rejects IMDS hosts
-    /// (including IPv4-mapped IPv6 and hex/octal/decimal encodings) and userinfo `@`,
-    /// regardless of scheme or `allow_insecure_http_loopback`.
+    /// Direct Production Proof 14: `validate_upstream_url_parts` and `is_imds_or_metadata_host`
+    /// ALWAYS reject cloud IMDS/metadata endpoints (AWS/GCP/Azure/Alibaba IPv4 `169.254.169.254`,
+    /// `100.100.100.200`, IPv6 `[fd00:ec2::254]`, IPv4-mapped IPv6 `[::ffff:169.254.169.254]`,
+    /// hex/octal/decimal encodings `0xa9fea9fe`, and metadata DNS names `metadata.google.internal`,
+    /// `metadata.goog`, `metadata.azure.internal`) plus userinfo `@`, regardless of scheme or
+    /// `allow_insecure_http_loopback`.
     #[kani::proof]
     #[kani::unwind(32)]
     fn proof_prod_upstream_url_blocks_imds_and_userinfo() {
@@ -2057,41 +2258,23 @@ mod direct_prod_kani_proofs {
             1 => "http",
             _ => "ftp",
         };
-        assert!(validate_upstream_url_parts(
-            scheme,
-            "169.254.169.254",
-            "169.254.169.254",
-            allow_http_loopback
-        )
-        .is_err());
-        assert!(validate_upstream_url_parts(
-            scheme,
-            "[fd00:ec2::254]",
-            "[fd00:ec2::254]",
-            allow_http_loopback
-        )
-        .is_err());
-        assert!(validate_upstream_url_parts(
-            scheme,
-            "[::ffff:169.254.169.254]",
-            "[::ffff:169.254.169.254]",
-            allow_http_loopback
-        )
-        .is_err());
-        assert!(validate_upstream_url_parts(
-            scheme,
-            "0xa9fea9fe",
-            "0xa9fea9fe",
-            allow_http_loopback
-        )
-        .is_err());
-        assert!(validate_upstream_url_parts(
-            scheme,
-            "metadata.google.internal",
-            "metadata.google.internal",
-            allow_http_loopback
-        )
-        .is_err());
+        let host_idx: u8 = kani::any();
+        kani::assume(host_idx < 8);
+        let imds_host = match host_idx {
+            0 => "169.254.169.254",
+            1 => "100.100.100.200",
+            2 => "[fd00:ec2::254]",
+            3 => "[::ffff:169.254.169.254]",
+            4 => "0xa9fea9fe",
+            5 => "metadata.google.internal",
+            6 => "metadata.goog",
+            _ => "metadata.azure.internal",
+        };
+        assert!(is_imds_or_metadata_host(imds_host));
+        assert!(
+            validate_upstream_url_parts(scheme, imds_host, imds_host, allow_http_loopback).is_err()
+        );
+        assert!(!is_imds_or_metadata_host("api.openai.com"));
         assert!(validate_upstream_url_parts(
             scheme,
             "evil@127.0.0.1",
@@ -2319,7 +2502,9 @@ mod direct_prod_kani_proofs {
     }
 
     /// Direct Production Proof 20: The exact production doubly-linked slab LRU core
-    /// (`SlabLruState`, `slab_lru_touch_front`, `slab_lru_insert_at_front`, `slab_lru_trim_to_capacity`)
+    /// (`SlabLruState`, `slab_lru_len_bounded`, `slab_lru_touch_front`, `slab_lru_insert_at_front`,
+    /// `slab_lru_head_key`, using linear `slab_lru_find_slot` as the symbolic-model equivalent of
+    /// `BoundedDigestLru`'s O(1) `HashMap` index; `slab_lru_trim_to_capacity` is verified in Proof 20b)
     /// never exceeds `cap` across arbitrary insert/touch sequences (including `cap == 0`),
     /// maintains symmetric cycle-free doubly-linked pointers, preserves uniqueness, and keeps
     /// the most recently inserted/touched key at `head` whenever `cap > 0`.
@@ -2778,6 +2963,206 @@ mod direct_prod_kani_proofs {
             );
         }
     }
+
+    /// Direct Production Proof 28 (Lv 81): `evaluate_clock_step` strictly enforces monotonic
+    /// `effective_wall_ms` / `next_high_water_wall_ms`, rejects backward rollbacks exceeding
+    /// `max_backward_jitter_ms` fail-closed with pool eviction, clamps minor NTP jitter without
+    /// extending TTLs, and permits legitimate forward sleep-wake jumps with zero false lock.
+    #[kani::proof]
+    fn proof_prod_clock_rollback_rejected_and_sleep_wake_safe() {
+        let prev_wall_ms: u64 = kani::any();
+        let prev_mono_ms: u64 = kani::any();
+        let high_water_wall_ms: u64 = kani::any();
+        let now_wall_ms: u64 = kani::any();
+        let now_mono_ms: u64 = kani::any();
+        let max_backward_jitter_ms: u64 = kani::any();
+        let sleep_wake_threshold_ms: u64 = kani::any();
+
+        let out = evaluate_clock_step(
+            prev_wall_ms,
+            prev_mono_ms,
+            high_water_wall_ms,
+            now_wall_ms,
+            now_mono_ms,
+            max_backward_jitter_ms,
+            sleep_wake_threshold_ms,
+        );
+
+        let baseline = if prev_wall_ms >= high_water_wall_ms {
+            prev_wall_ms
+        } else {
+            high_water_wall_ms
+        };
+        assert!(out.effective_wall_ms >= baseline);
+        assert!(out.next_high_water_wall_ms >= baseline);
+        assert!(out.effective_wall_ms >= high_water_wall_ms);
+        assert!(out.next_high_water_wall_ms >= high_water_wall_ms);
+
+        if now_wall_ms < baseline {
+            let backward = baseline - now_wall_ms;
+            if backward > max_backward_jitter_ms {
+                assert!(out.kind == ClockStepKind::ClockRollbackAttack);
+                assert!(out.reject_fail_closed);
+                assert!(out.evict_upstream_pool);
+                assert!(out.effective_wall_ms == baseline);
+                assert!(out.next_high_water_wall_ms == baseline);
+            } else {
+                assert!(out.kind == ClockStepKind::MinorNtpJitter);
+                assert!(!out.reject_fail_closed);
+                assert!(!out.evict_upstream_pool);
+                assert!(out.effective_wall_ms == baseline);
+                assert!(out.next_high_water_wall_ms == baseline);
+            }
+        } else {
+            assert!(!out.reject_fail_closed);
+            assert!(out.effective_wall_ms == now_wall_ms);
+            assert!(out.next_high_water_wall_ms == now_wall_ms);
+            let wall_delta = now_wall_ms.saturating_sub(prev_wall_ms);
+            let mono_delta = now_mono_ms.saturating_sub(prev_mono_ms);
+            if wall_delta > mono_delta.saturating_add(sleep_wake_threshold_ms) {
+                assert!(out.kind == ClockStepKind::SleepWakeForward);
+                assert!(out.evict_upstream_pool);
+            } else {
+                assert!(out.kind == ClockStepKind::Normal);
+                assert!(!out.evict_upstream_pool);
+            }
+        }
+    }
+
+    /// Direct Production Proof 29 (Lv 81): `authorize_unlock_destination_with_clock_guard`
+    /// rejects wall-clock rollback attacks fail-closed and guarantees a grant expired at
+    /// `wal_high_water_unix` can NEVER be resurrected or extended by rolling back `now_unix`.
+    #[kani::proof]
+    fn proof_prod_unlock_rejects_wall_clock_rollback_replay() {
+        let input = any_unlock_input();
+        let wal_high_water_unix: u64 = kani::any();
+        let max_backward_jitter_secs: u64 = kani::any();
+
+        let res = authorize_unlock_destination_with_clock_guard(
+            input,
+            wal_high_water_unix,
+            max_backward_jitter_secs,
+        );
+
+        if input.now_unix.saturating_add(max_backward_jitter_secs) < wal_high_water_unix {
+            assert!(res.is_err());
+        } else {
+            assert!(res.is_ok());
+            if let Ok(out) = res {
+                // Expired at WAL high-water time => NEVER authorized regardless of now_unix rollback!
+                if wal_high_water_unix >= input.expires_at_unix {
+                    assert!(!out.authorized);
+                    assert!(out.next_locked == input.currently_locked);
+                }
+                if out.authorized {
+                    assert!(wal_high_water_unix < input.expires_at_unix);
+                    assert!(input.now_unix < input.expires_at_unix);
+                    assert!(!out.next_locked);
+                    assert!(input.sig_valid && input.format_valid && !input.grant_already_used);
+                }
+            }
+        }
+    }
+
+    /// Direct Production Proof 30 (Lv 81): `evaluate_wal_compaction_and_warning` enforces
+    /// byte-threshold compaction, warning watermark, hard-limit escalation, and safe config clamping.
+    #[kani::proof]
+    fn proof_prod_wal_byte_compaction_and_warning_bounds() {
+        let entries_since_compact: usize = kani::any();
+        let max_entries: usize = kani::any();
+        let current_bytes: u64 = kani::any();
+        let compact_bytes_threshold: u64 = kani::any();
+        let warn_bytes_threshold: u64 = kani::any();
+        let hard_max_bytes: u64 = kani::any();
+
+        let dec = evaluate_wal_compaction_and_warning(
+            entries_since_compact,
+            max_entries,
+            current_bytes,
+            compact_bytes_threshold,
+            warn_bytes_threshold,
+            hard_max_bytes,
+        );
+
+        assert!(dec.hard_limit_exceeded == (current_bytes > hard_max_bytes));
+        if current_bytes > hard_max_bytes {
+            assert!(dec.hard_limit_exceeded);
+            assert!(dec.warn_high_watermark);
+            assert!(dec.should_compact);
+        }
+        if compact_bytes_threshold > 0 && current_bytes >= compact_bytes_threshold {
+            assert!(dec.should_compact);
+        }
+        if max_entries > 0 && entries_since_compact >= max_entries {
+            assert!(dec.should_compact);
+        }
+        if warn_bytes_threshold > 0 && current_bytes >= warn_bytes_threshold {
+            assert!(dec.warn_high_watermark);
+        }
+
+        // Verify constant hierarchy and clamp bounds across all symbolic u64 values.
+        assert!(MIN_WAL_COMPACT_BYTES < DEFAULT_WAL_COMPACT_BYTES);
+        assert!(DEFAULT_WAL_COMPACT_BYTES < MAX_WAL_COMPACT_BYTES);
+        assert!(MAX_WAL_COMPACT_BYTES < DEFAULT_WAL_WARN_BYTES);
+        assert!(DEFAULT_WAL_WARN_BYTES < MAX_WAL_WARN_BYTES);
+        assert!(MAX_WAL_WARN_BYTES < MAX_WAL_BYTES);
+
+        let (c_compact, _) =
+            clamp_persistence_u64(current_bytes, MIN_WAL_COMPACT_BYTES, MAX_WAL_COMPACT_BYTES);
+        assert!(c_compact >= MIN_WAL_COMPACT_BYTES && c_compact <= MAX_WAL_COMPACT_BYTES);
+
+        let (c_warn, _) =
+            clamp_persistence_u64(current_bytes, MIN_WAL_WARN_BYTES, MAX_WAL_WARN_BYTES);
+        assert!(c_warn >= MIN_WAL_WARN_BYTES && c_warn <= MAX_WAL_WARN_BYTES);
+    }
+
+    /// Direct Production Proof 31 (Lv 81): `evaluate_upstream_pool_conn` evicts stale or
+    /// sleep-wake sockets unconditionally, and `should_retry_upstream_transient` strictly bounds
+    /// retries to `min(max_retries, hard_max_retries)` and never retries after request commit.
+    #[kani::proof]
+    fn proof_prod_upstream_pool_eviction_and_retry_bounded() {
+        let conn_age_ms: u64 = kani::any();
+        let conn_idle_ms: u64 = kani::any();
+        let max_age_ms: u64 = kani::any();
+        let max_idle_ms: u64 = kani::any();
+        let sleep_wake_evict: bool = kani::any();
+
+        let reusable = evaluate_upstream_pool_conn(
+            conn_age_ms,
+            conn_idle_ms,
+            max_age_ms,
+            max_idle_ms,
+            sleep_wake_evict,
+        );
+        if sleep_wake_evict || conn_age_ms >= max_age_ms || conn_idle_ms >= max_idle_ms {
+            assert!(!reusable);
+        }
+        if reusable {
+            assert!(!sleep_wake_evict);
+            assert!(conn_age_ms < max_age_ms);
+            assert!(conn_idle_ms < max_idle_ms);
+        }
+
+        let attempt: u8 = kani::any();
+        let max_retries: u8 = kani::any();
+        let before_request_committed: bool = kani::any();
+        let hard_max_retries: u8 = kani::any();
+
+        let retry = should_retry_upstream_transient(
+            attempt,
+            max_retries,
+            before_request_committed,
+            hard_max_retries,
+        );
+        if !before_request_committed || attempt >= max_retries || attempt >= hard_max_retries {
+            assert!(!retry);
+        }
+        if retry {
+            assert!(before_request_committed);
+            assert!(attempt < max_retries);
+            assert!(attempt < hard_max_retries);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2848,9 +3233,26 @@ mod tests {
 
         // Direct production-code unit checks
         assert!(is_imds_or_metadata_host("169.254.169.254"));
+        assert!(is_imds_or_metadata_host("100.100.100.200"));
         assert!(is_imds_or_metadata_host("[fd00:ec2::254]"));
         assert!(is_imds_or_metadata_host("metadata.google.internal"));
+        assert!(is_imds_or_metadata_host("metadata.goog"));
+        assert!(is_imds_or_metadata_host("metadata.azure.internal"));
         assert!(!is_imds_or_metadata_host("api.openai.com"));
+        assert!(
+            validate_upstream_url_parts("https", "100.100.100.200", "100.100.100.200", false)
+                .is_err()
+        );
+        assert!(
+            validate_upstream_url_parts("https", "metadata.goog", "metadata.goog", false).is_err()
+        );
+        assert!(validate_upstream_url_parts(
+            "https",
+            "metadata.azure.internal",
+            "metadata.azure.internal",
+            false
+        )
+        .is_err());
         assert!(
             validate_upstream_url_parts("https", "169.254.169.254", "169.254.169.254", false)
                 .is_err()
@@ -3117,5 +3519,140 @@ mod tests {
         });
         assert!(!head_mismatch.authorized && head_mismatch.next_locked);
         assert_eq!(head_mismatch.error, Some(UnlockAuthError::WalHeadMismatch));
+    }
+
+    #[test]
+    fn lv81_formal_clock_wal_and_upstream_pool_unit_checks() {
+        // 1. evaluate_clock_step: Normal, SleepWakeForward, MinorNtpJitter, ClockRollbackAttack
+        let normal =
+            evaluate_clock_step(1_000_000, 100, 1_000_000, 1_005_000, 5_100, 5_000, 30_000);
+        assert_eq!(normal.kind, ClockStepKind::Normal);
+        assert_eq!(normal.effective_wall_ms, 1_005_000);
+        assert_eq!(normal.next_high_water_wall_ms, 1_005_000);
+        assert!(!normal.evict_upstream_pool);
+        assert!(!normal.reject_fail_closed);
+
+        let sleep_wake = evaluate_clock_step(
+            1_000_000,
+            100,
+            1_000_000,
+            1_000_000 + 7_200_000,
+            120,
+            5_000,
+            30_000,
+        );
+        assert_eq!(sleep_wake.kind, ClockStepKind::SleepWakeForward);
+        assert_eq!(sleep_wake.effective_wall_ms, 8_200_000);
+        assert_eq!(sleep_wake.next_high_water_wall_ms, 8_200_000);
+        assert!(sleep_wake.evict_upstream_pool);
+        assert!(!sleep_wake.reject_fail_closed);
+
+        let jitter = evaluate_clock_step(1_000_000, 100, 1_000_000, 998_000, 200, 5_000, 30_000);
+        assert_eq!(jitter.kind, ClockStepKind::MinorNtpJitter);
+        assert_eq!(jitter.effective_wall_ms, 1_000_000);
+        assert_eq!(jitter.next_high_water_wall_ms, 1_000_000);
+        assert!(!jitter.evict_upstream_pool);
+        assert!(!jitter.reject_fail_closed);
+
+        let rollback = evaluate_clock_step(1_000_000, 100, 1_000_000, 990_000, 200, 5_000, 30_000);
+        assert_eq!(rollback.kind, ClockStepKind::ClockRollbackAttack);
+        assert_eq!(rollback.effective_wall_ms, 1_000_000);
+        assert_eq!(rollback.next_high_water_wall_ms, 1_000_000);
+        assert!(rollback.evict_upstream_pool);
+        assert!(rollback.reject_fail_closed);
+
+        // 2. authorize_unlock_destination_with_clock_guard
+        let grant_in = UnlockAuthInput {
+            sig_valid: true,
+            format_valid: true,
+            issued_at_unix: 1_000,
+            expires_at_unix: 1_300,
+            now_unix: 1_298,
+            target_matches: true,
+            head_hash_matches: true,
+            wal_seq_matches: true,
+            grant_already_used: false,
+            currently_locked: true,
+        };
+        // Expired at WAL high-water (1_300) even though now_unix rolled back 2s within 5s jitter -> Expired!
+        let clamped_expired =
+            authorize_unlock_destination_with_clock_guard(grant_in, 1_300, 5).unwrap();
+        assert!(!clamped_expired.authorized);
+        assert_eq!(clamped_expired.error, Some(UnlockAuthError::Expired));
+        // Rolled back beyond jitter -> Err("unlock_clock_rollback_detected")
+        assert_eq!(
+            authorize_unlock_destination_with_clock_guard(grant_in, 1_310, 5),
+            Err("unlock_clock_rollback_detected")
+        );
+        // Valid non-rolled-back clock -> authorized
+        let valid_ok = authorize_unlock_destination_with_clock_guard(grant_in, 1_290, 5).unwrap();
+        assert!(valid_ok.authorized && !valid_ok.next_locked);
+
+        // 3. evaluate_wal_compaction_and_warning
+        let ok_wal = evaluate_wal_compaction_and_warning(
+            10,
+            4096,
+            1024,
+            DEFAULT_WAL_COMPACT_BYTES,
+            DEFAULT_WAL_WARN_BYTES,
+            MAX_WAL_BYTES,
+        );
+        assert!(
+            !ok_wal.should_compact && !ok_wal.warn_high_watermark && !ok_wal.hard_limit_exceeded
+        );
+
+        let byte_compact = evaluate_wal_compaction_and_warning(
+            5,
+            4096,
+            DEFAULT_WAL_COMPACT_BYTES,
+            DEFAULT_WAL_COMPACT_BYTES,
+            DEFAULT_WAL_WARN_BYTES,
+            MAX_WAL_BYTES,
+        );
+        assert!(
+            byte_compact.should_compact
+                && !byte_compact.warn_high_watermark
+                && !byte_compact.hard_limit_exceeded
+        );
+
+        let warn_wal = evaluate_wal_compaction_and_warning(
+            5,
+            4096,
+            DEFAULT_WAL_WARN_BYTES,
+            DEFAULT_WAL_COMPACT_BYTES,
+            DEFAULT_WAL_WARN_BYTES,
+            MAX_WAL_BYTES,
+        );
+        assert!(
+            warn_wal.should_compact
+                && warn_wal.warn_high_watermark
+                && !warn_wal.hard_limit_exceeded
+        );
+
+        let hard_wal =
+            evaluate_wal_compaction_and_warning(1, 0, MAX_WAL_BYTES + 1, 0, 0, MAX_WAL_BYTES);
+        assert!(
+            hard_wal.should_compact && hard_wal.warn_high_watermark && hard_wal.hard_limit_exceeded
+        );
+
+        // 4. evaluate_upstream_pool_conn & should_retry_upstream_transient
+        assert!(evaluate_upstream_pool_conn(
+            1_000, 500, 300_000, 60_000, false
+        ));
+        assert!(!evaluate_upstream_pool_conn(
+            1_000, 500, 300_000, 60_000, true
+        ));
+        assert!(!evaluate_upstream_pool_conn(
+            300_000, 500, 300_000, 60_000, false
+        ));
+        assert!(!evaluate_upstream_pool_conn(
+            1_000, 60_000, 300_000, 60_000, false
+        ));
+
+        assert!(should_retry_upstream_transient(0, 2, true, 2));
+        assert!(should_retry_upstream_transient(1, 2, true, 2));
+        assert!(!should_retry_upstream_transient(2, 2, true, 2));
+        assert!(!should_retry_upstream_transient(0, 2, false, 2));
+        assert!(!should_retry_upstream_transient(2, 10, true, 2));
     }
 }

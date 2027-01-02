@@ -468,6 +468,7 @@ async fn lv28_adversarial_stealth_redteam_suite_100_percent_blocked() {
                 require_json: true,
                 enable_stealth_and_budget: true,
                 workload_id: "lv28-slow-beacon-agent".to_string(),
+                allow_synthetic_clock_for_tests: true,
                 ..Default::default()
             },
             build_scanner(),

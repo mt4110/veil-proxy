@@ -150,6 +150,10 @@ pub struct TelemetrySink {
     allowed_total: AtomicU64,
     blocked_total: AtomicU64,
     kill_switch_revocations_total: AtomicU64,
+    upstream_pool_evictions_total: AtomicU64,
+    upstream_transient_recoveries_total: AtomicU64,
+    clock_rollback_rejections_total: AtomicU64,
+    sleep_wake_events_total: AtomicU64,
     by_decision: Mutex<BTreeMap<&'static str, u64>>,
     sinks: Mutex<Vec<FileSink>>,
 }
@@ -167,9 +171,51 @@ impl TelemetrySink {
             allowed_total: AtomicU64::new(0),
             blocked_total: AtomicU64::new(0),
             kill_switch_revocations_total: AtomicU64::new(0),
+            upstream_pool_evictions_total: AtomicU64::new(0),
+            upstream_transient_recoveries_total: AtomicU64::new(0),
+            clock_rollback_rejections_total: AtomicU64::new(0),
+            sleep_wake_events_total: AtomicU64::new(0),
             by_decision: Mutex::new(BTreeMap::new()),
             sinks: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn record_upstream_pool_eviction(&self, count: u64) {
+        if count > 0 {
+            self.upstream_pool_evictions_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_upstream_transient_recovery(&self) {
+        self.upstream_transient_recoveries_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_clock_rollback_rejection(&self) {
+        self.clock_rollback_rejections_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_sleep_wake_event(&self) {
+        self.sleep_wake_events_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn upstream_pool_evictions_total(&self) -> u64 {
+        self.upstream_pool_evictions_total.load(Ordering::Relaxed)
+    }
+
+    pub fn upstream_transient_recoveries_total(&self) -> u64 {
+        self.upstream_transient_recoveries_total
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn clock_rollback_rejections_total(&self) -> u64 {
+        self.clock_rollback_rejections_total.load(Ordering::Relaxed)
+    }
+
+    pub fn sleep_wake_events_total(&self) -> u64 {
+        self.sleep_wake_events_total.load(Ordering::Relaxed)
     }
 
     pub fn add_file_sink(&self, path: &Path, format: SiemFormat) -> Result<()> {
@@ -308,6 +354,43 @@ impl TelemetrySink {
         );
         out.push_str("# TYPE veil_proxy_chain_seq counter\n");
         out.push_str(&format!("veil_proxy_chain_seq {chain_seq}\n"));
+
+        out.push_str(
+            "# HELP veil_proxy_upstream_pool_evictions_total Stale or sleep-wake evicted upstream pool connections.\n",
+        );
+        out.push_str("# TYPE veil_proxy_upstream_pool_evictions_total counter\n");
+        out.push_str(&format!(
+            "veil_proxy_upstream_pool_evictions_total {}\n",
+            self.upstream_pool_evictions_total.load(Ordering::Relaxed)
+        ));
+
+        out.push_str(
+            "# HELP veil_proxy_upstream_transient_recoveries_total Successful upstream reconnect recoveries after stale socket or transient connect error.\n",
+        );
+        out.push_str("# TYPE veil_proxy_upstream_transient_recoveries_total counter\n");
+        out.push_str(&format!(
+            "veil_proxy_upstream_transient_recoveries_total {}\n",
+            self.upstream_transient_recoveries_total
+                .load(Ordering::Relaxed)
+        ));
+
+        out.push_str(
+            "# HELP veil_proxy_clock_rollback_rejections_total Fail-closed rejections triggered by backward wall-clock rollback detection.\n",
+        );
+        out.push_str("# TYPE veil_proxy_clock_rollback_rejections_total counter\n");
+        out.push_str(&format!(
+            "veil_proxy_clock_rollback_rejections_total {}\n",
+            self.clock_rollback_rejections_total.load(Ordering::Relaxed)
+        ));
+
+        out.push_str(
+            "# HELP veil_proxy_sleep_wake_events_total Detected legitimate host sleep-wake forward wall-clock jumps.\n",
+        );
+        out.push_str("# TYPE veil_proxy_sleep_wake_events_total counter\n");
+        out.push_str(&format!(
+            "veil_proxy_sleep_wake_events_total {}\n",
+            self.sleep_wake_events_total.load(Ordering::Relaxed)
+        ));
         out
     }
 }

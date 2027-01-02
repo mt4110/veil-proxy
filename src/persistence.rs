@@ -18,15 +18,18 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-pub use veil_formal_model::MAX_WAL_BYTES;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use veil_formal_model::{
-    authorize_unlock_destination, slab_lru_clamped_capacity, slab_lru_head_key,
-    slab_lru_insert_at_front, slab_lru_touch_front, slab_lru_walk_mru, wal_classify_corrupt_line,
-    wal_next_seq, wal_step_persistent_lock, wal_wal_size_allowed, LruSlabSlot,
-    PersistenceBudgetLimits, SlabInsertOutcome, SlabLruState, UnlockAuthInput,
-    WalCorruptLineDisposition, WalPersistentViolation, MAX_UNLOCK_GRANT_TTL_SECS,
+    authorize_unlock_destination_with_clock_guard, evaluate_clock_step,
+    evaluate_wal_compaction_and_warning, slab_lru_head_key, slab_lru_insert_at_front,
+    slab_lru_len_bounded, slab_lru_touch_front, slab_lru_trim_to_capacity, slab_lru_walk_mru,
+    wal_classify_corrupt_line, wal_next_seq, wal_step_persistent_lock, wal_wal_size_allowed,
+    LruSlabSlot, PersistenceBudgetLimits, SlabInsertOutcome, SlabLruState, UnlockAuthInput,
+    WalCorruptLineDisposition, WalPersistentViolation, DEFAULT_MAX_CLOCK_BACKWARD_JITTER_MS,
+    DEFAULT_SLEEP_WAKE_THRESHOLD_MS, DEFAULT_WAL_COMPACT_BYTES, DEFAULT_WAL_WARN_BYTES,
+    MAX_UNLOCK_GRANT_TTL_SECS,
 };
+pub use veil_formal_model::{ClockStepKind, ClockStepOutcome, WalSizeDecision, MAX_WAL_BYTES};
 use zeroize::Zeroizing;
 
 const WAL_CHAIN_DOMAIN: &[u8] = b"veil-proxy-wal-v1\0";
@@ -78,10 +81,12 @@ impl Default for BoundedDigestLru {
 
 impl BoundedDigestLru {
     pub fn new(capacity: usize) -> Self {
+        let slab = SlabLruState::new(capacity);
+        debug_assert!(slab_lru_len_bounded(&slab));
         Self {
             index: HashMap::new(),
             slots: Vec::new(),
-            slab: SlabLruState::new(capacity),
+            slab,
         }
     }
 
@@ -116,11 +121,13 @@ impl BoundedDigestLru {
         if self.slab.capacity == 0 {
             return false;
         }
-        if let Some(&idx) = self.index.get(digest) {
+        let hit = if let Some(&idx) = self.index.get(digest) {
             slab_lru_touch_front(&mut self.slab, &mut self.slots, idx)
         } else {
             false
-        }
+        };
+        debug_assert!(slab_lru_len_bounded(&self.slab));
+        hit
     }
 
     /// Promotes `digest` to MRU if present (returning `true`), or inserts it at MRU
@@ -132,45 +139,50 @@ impl BoundedDigestLru {
         }
         if let Some(&idx) = self.index.get(&digest) {
             slab_lru_touch_front(&mut self.slab, &mut self.slots, idx);
+            debug_assert!(slab_lru_len_bounded(&self.slab));
             return true;
         }
-        if self.slab.needs_new_slot() && self.slots.len() == self.slab.len {
+        if self.slab.needs_new_slot() && self.slots.len() <= self.slab.len {
             self.slots.push(LruSlabSlot::empty([0u8; 32]));
         }
         match slab_lru_insert_at_front(&mut self.slab, &mut self.slots, digest) {
             SlabInsertOutcome::Disabled => false,
             SlabInsertOutcome::InsertedAt { idx } => {
                 self.index.insert(digest, idx);
+                debug_assert!(slab_lru_len_bounded(&self.slab));
                 false
             }
             SlabInsertOutcome::EvictedTailAndInserted { idx, evicted_key } => {
                 self.index.remove(&evicted_key);
                 self.index.insert(digest, idx);
+                debug_assert!(slab_lru_len_bounded(&self.slab));
                 false
             }
         }
     }
 
     pub fn set_capacity(&mut self, new_capacity: usize) {
-        let clamped = slab_lru_clamped_capacity(new_capacity);
-        if clamped == self.slab.capacity {
-            return;
-        }
-        if clamped == 0 {
-            self.clear();
-            self.slab.capacity = 0;
-            return;
-        }
-        if clamped < self.slab.len {
-            let kept: Vec<[u8; 32]> = self.iter_mru().into_iter().take(clamped).collect();
-            let mut rebuilt = Self::new(clamped);
-            for d in kept.into_iter().rev() {
-                rebuilt.insert_or_touch(d);
+        let evicted =
+            slab_lru_trim_to_capacity(&mut self.slab, &mut self.slots, new_capacity, |_| {});
+        if self.slab.capacity == 0 {
+            self.index.clear();
+            self.slots.clear();
+        } else if evicted > 0 {
+            // `slab_lru_evict_tail` compacts active slots strictly into `0..self.slab.len` by
+            // relocating `slots[last_idx]` into vacated tail slots (`R2B-01`). Truncate trailing
+            // unoccupied slots and rebuild the O(1) lookup index from `0..self.slab.len` so
+            // subsequent O(1) `touch`/`insert_or_touch` calls always resolve the exact slab slot.
+            self.slots.truncate(self.slab.len);
+            self.index.clear();
+            self.index.reserve(self.slab.len);
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if slot.occupied {
+                    self.index.insert(slot.key, idx);
+                }
             }
-            *self = rebuilt;
-        } else {
-            self.slab.capacity = clamped;
         }
+        debug_assert!(slab_lru_len_bounded(&self.slab));
+        debug_assert_eq!(self.index.len(), self.slab.len);
     }
 
     /// Returns all cached digests in MRU-to-LRU order.
@@ -289,6 +301,26 @@ fn default_exempt_dedup_lru_capacity() -> usize {
     DEFAULT_EXEMPT_DEDUP_LRU_CAP
 }
 
+fn default_wal_compact_bytes() -> u64 {
+    DEFAULT_WAL_COMPACT_BYTES
+}
+
+fn default_wal_warn_bytes() -> u64 {
+    DEFAULT_WAL_WARN_BYTES
+}
+
+fn default_max_clock_backward_jitter_ms() -> u64 {
+    DEFAULT_MAX_CLOCK_BACKWARD_JITTER_MS
+}
+
+fn default_sleep_wake_threshold_ms() -> u64 {
+    DEFAULT_SLEEP_WAKE_THRESHOLD_MS
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Disk durability policy for WAL writes.
 ///
 /// - `RiskImmediate` (default): immediately calls `sync_data()` on every taint record,
@@ -343,6 +375,18 @@ pub struct BudgetPolicy {
     /// Automatic atomic WAL compaction threshold (`0` disables compaction).
     #[serde(default = "default_max_wal_entries")]
     pub max_wal_entries: usize,
+    /// Automatic atomic WAL compaction byte-size threshold (`0` disables byte-triggered compaction).
+    #[serde(default = "default_wal_compact_bytes")]
+    pub wal_compact_bytes: u64,
+    /// High-watermark WAL byte-size warning threshold (`0` disables warning).
+    #[serde(default = "default_wal_warn_bytes")]
+    pub wal_warn_bytes: u64,
+    /// Maximum tolerated backward wall-clock NTP jitter in milliseconds before fail-closed rejection.
+    #[serde(default = "default_max_clock_backward_jitter_ms")]
+    pub max_clock_backward_jitter_ms: u64,
+    /// Forward wall-vs-monotonic divergence threshold (ms) classifying legitimate sleep-wake jumps.
+    #[serde(default = "default_sleep_wake_threshold_ms")]
+    pub sleep_wake_threshold_ms: u64,
     /// WAL `sync_data()` durability policy.
     #[serde(default)]
     pub wal_sync_mode: WalSyncMode,
@@ -363,6 +407,10 @@ impl Default for BudgetPolicy {
             exempt_dedup_lru_capacity: default_exempt_dedup_lru_capacity(),
             persist_window_fragments: true,
             max_wal_entries: default_max_wal_entries(),
+            wal_compact_bytes: default_wal_compact_bytes(),
+            wal_warn_bytes: default_wal_warn_bytes(),
+            max_clock_backward_jitter_ms: default_max_clock_backward_jitter_ms(),
+            sleep_wake_threshold_ms: default_sleep_wake_threshold_ms(),
             wal_sync_mode: WalSyncMode::RiskImmediate,
         }
     }
@@ -447,6 +495,8 @@ enum WalOp {
         destinations: BTreeMap<String, CompactedDestinationState>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         used_unlock_grant_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        high_water_wall_ms: u64,
     },
 }
 
@@ -590,6 +640,15 @@ pub struct PersistentStateStore {
     head_hash: String,
     entries_since_compact: usize,
     compaction_count: u64,
+    mono_epoch: Instant,
+    last_mono_instant: Instant,
+    last_wall_ms: u64,
+    high_water_wall_ms: u64,
+    clock_rollback_events: u64,
+    sleep_wake_events: u64,
+    wal_size_warnings: u64,
+    wal_bytes_approx: u64,
+    last_compacted_bytes: u64,
     tainted_hashes: BTreeMap<String, TaintRecord>,
     destinations: BTreeMap<String, DestinationState>,
     used_unlock_grant_ids: BTreeSet<String>,
@@ -929,6 +988,7 @@ impl PersistentStateStore {
         let mut seq = 0u64;
         let mut head_hash = "0".repeat(64);
         let mut entries_since_compact = 0usize;
+        let mut high_water_wall_ms = 0u64;
         let mut tainted_hashes = BTreeMap::new();
         let mut destinations: BTreeMap<String, DestinationState> = BTreeMap::new();
         let mut used_unlock_grant_ids: BTreeSet<String> = BTreeSet::new();
@@ -1017,6 +1077,7 @@ impl PersistentStateStore {
                     &mut tainted_hashes,
                     &mut destinations,
                     &mut used_unlock_grant_ids,
+                    &mut high_water_wall_ms,
                     &entry.op,
                     &policy,
                 );
@@ -1036,6 +1097,9 @@ impl PersistentStateStore {
         }
 
         let wal_file = open_wal_append(&wal_path)?;
+        let wal_bytes_approx = wal_file.metadata().map(|m| m.len()).unwrap_or(0);
+        let last_compacted_bytes = wal_bytes_approx;
+        let init_mono = Instant::now();
         let report = WalRecoveryReport {
             tail_corrupted,
             truncated_tail_bytes,
@@ -1052,6 +1116,15 @@ impl PersistentStateStore {
                 head_hash,
                 entries_since_compact,
                 compaction_count: 0,
+                mono_epoch: init_mono,
+                last_mono_instant: init_mono,
+                last_wall_ms: 0,
+                high_water_wall_ms,
+                clock_rollback_events: 0,
+                sleep_wake_events: 0,
+                wal_size_warnings: 0,
+                wal_bytes_approx,
+                last_compacted_bytes,
                 tainted_hashes,
                 destinations,
                 used_unlock_grant_ids,
@@ -1106,6 +1179,22 @@ impl PersistentStateStore {
 
     pub fn compaction_count(&self) -> u64 {
         self.compaction_count
+    }
+
+    pub fn high_water_wall_ms(&self) -> u64 {
+        self.high_water_wall_ms
+    }
+
+    pub fn clock_rollback_events(&self) -> u64 {
+        self.clock_rollback_events
+    }
+
+    pub fn sleep_wake_events(&self) -> u64 {
+        self.sleep_wake_events
+    }
+
+    pub fn wal_size_warnings(&self) -> u64 {
+        self.wal_size_warnings
     }
 
     pub fn wal_file_bytes(&self) -> u64 {
@@ -1167,6 +1256,7 @@ impl PersistentStateStore {
             tainted: self.tainted_hashes.values().cloned().collect(),
             destinations,
             used_unlock_grant_ids: self.used_unlock_grant_ids.iter().cloned().collect(),
+            high_water_wall_ms: self.high_water_wall_ms,
         };
         let entry_hash = compute_wal_hash(next_seq, &self.head_hash, &op)?;
         let entry = WalEntry {
@@ -1177,8 +1267,17 @@ impl PersistentStateStore {
         };
         let mut payload = serde_json::to_vec(&entry)?;
         payload.push(b'\n');
+        if !wal_wal_size_allowed(payload.len() as u64) {
+            return Err(anyhow!(
+                "WAL compaction snapshot ({} bytes) exceeds {} byte hard limit (fail-closed)",
+                payload.len(),
+                MAX_WAL_BYTES
+            ));
+        }
         write_wal_atomic(&self.wal_path, &payload)?;
         self.wal_file = open_wal_append(&self.wal_path)?;
+        self.wal_bytes_approx = payload.len() as u64;
+        self.last_compacted_bytes = self.wal_bytes_approx;
         self.needs_leading_newline = false;
         self.seq = next_seq;
         self.head_hash = entry_hash;
@@ -1444,10 +1543,187 @@ impl PersistentStateStore {
         newly_exempt_digests: &[[u8; 32]],
         dedup_hit_digests: &[[u8; 32]],
     ) -> Result<(Result<(), String>, BudgetSnapshot)> {
+        let (verdict, snap, _) = self.evaluate_and_charge_budget_with_clock_and_dedup(
+            workload_id,
+            destination,
+            now_ms,
+            raw_bytes,
+            high_entropy_bytes,
+            high_entropy_bits,
+            exempt_artifacts,
+            exempt_artifact_bytes,
+            exempt_uuids,
+            exempt_uuid_bytes,
+            fragments,
+            newly_exempt_digests,
+            dedup_hit_digests,
+        )?;
+        Ok((verdict, snap))
+    }
+
+    /// Validate wall-clock monotonicity and sleep-wake steps via `evaluate_clock_step`
+    /// under the store mutex without mutating WAL entries.
+    ///
+    /// Intended for gateway request ingress BEFORE step 1b capability verification so
+    /// clock-rollback attacks are blocked fail-closed even when `enable_stealth_and_budget == false`,
+    /// and expired capability tokens can never be resurrected by NTP jitter or rollback.
+    pub fn advance_and_validate_clock(&mut self, now_ms: u64) -> Result<ClockStepOutcome> {
         if self.handed_off {
             return Err(anyhow!("WAL store handed off to successor"));
         }
+        if now_ms == 0 {
+            let baseline_wall = self.last_wall_ms.max(self.high_water_wall_ms);
+            self.clock_rollback_events = self.clock_rollback_events.saturating_add(1);
+            return Ok(ClockStepOutcome {
+                kind: ClockStepKind::ClockRollbackAttack,
+                effective_wall_ms: baseline_wall,
+                next_high_water_wall_ms: baseline_wall,
+                evict_upstream_pool: true,
+                reject_fail_closed: true,
+            });
+        }
+
+        let now_mono_instant = Instant::now();
+        let now_mono_ms = now_mono_instant
+            .saturating_duration_since(self.mono_epoch)
+            .as_millis() as u64;
+        let (prev_wall_ms, prev_mono_ms) = if self.last_wall_ms > 0 {
+            let pm = self
+                .last_mono_instant
+                .saturating_duration_since(self.mono_epoch)
+                .as_millis() as u64;
+            (self.last_wall_ms, pm)
+        } else if self.high_water_wall_ms > 0 && now_ms < self.high_water_wall_ms {
+            (self.high_water_wall_ms, now_mono_ms)
+        } else {
+            (now_ms, now_mono_ms)
+        };
+
+        let clock_outcome = evaluate_clock_step(
+            prev_wall_ms,
+            prev_mono_ms,
+            self.high_water_wall_ms,
+            now_ms,
+            now_mono_ms,
+            self.policy.max_clock_backward_jitter_ms,
+            self.policy.sleep_wake_threshold_ms,
+        );
+
+        if clock_outcome.reject_fail_closed {
+            self.clock_rollback_events = self.clock_rollback_events.saturating_add(1);
+            return Ok(clock_outcome);
+        }
+
+        let effective_now_ms = clock_outcome.effective_wall_ms;
+        if clock_outcome.kind == ClockStepKind::SleepWakeForward {
+            self.sleep_wake_events = self.sleep_wake_events.saturating_add(1);
+            let burst_ms = self.policy.burst_window_ms;
+            for d in self.destinations.values_mut() {
+                let _ = d.burst_bits_at(effective_now_ms, burst_ms);
+            }
+        }
+        self.high_water_wall_ms = clock_outcome.next_high_water_wall_ms;
+        self.last_wall_ms = effective_now_ms;
+        self.last_mono_instant = now_mono_instant;
+
+        Ok(clock_outcome)
+    }
+
+    /// Evaluate clock monotonicity / sleep-wake step via `evaluate_clock_step`, then check and
+    /// charge covert entropy/chunks, exempted artifact/UUID quotas, and bounded digest-LRU updates.
+    ///
+    /// Returns `(budget_verdict, snapshot, clock_step_outcome)` so callers such as the gateway
+    /// can evict stale pooled upstream sockets on `SleepWakeForward` and fail closed immediately
+    /// on `ClockRollbackAttack` without corrupting WAL or destination state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_and_charge_budget_with_clock_and_dedup(
+        &mut self,
+        workload_id: &str,
+        destination: &str,
+        now_ms: u64,
+        raw_bytes: u64,
+        high_entropy_bytes: u64,
+        high_entropy_bits: u64,
+        exempt_artifacts: u64,
+        exempt_artifact_bytes: u64,
+        exempt_uuids: u64,
+        exempt_uuid_bytes: u64,
+        fragments: &[String],
+        newly_exempt_digests: &[[u8; 32]],
+        dedup_hit_digests: &[[u8; 32]],
+    ) -> Result<(Result<(), String>, BudgetSnapshot, ClockStepOutcome)> {
+        if self.handed_off {
+            return Err(anyhow!("WAL store handed off to successor"));
+        }
+        if wal_next_seq(self.seq).is_none() {
+            return Err(anyhow!("WAL sequence overflow"));
+        }
+
+        let clock_outcome = self.advance_and_validate_clock(now_ms)?;
+
         let key = dest_key(workload_id, destination);
+        if clock_outcome.reject_fail_closed {
+            let burst_ms = self.policy.burst_window_ms;
+            let snap = self
+                .destinations
+                .get_mut(&key)
+                .map(|d| d.snapshot(clock_outcome.effective_wall_ms, burst_ms))
+                .unwrap_or_default();
+            return Ok((
+                Err("clock_rollback_detected".to_string()),
+                snap,
+                clock_outcome,
+            ));
+        }
+
+        let (verdict, snap) = self.charge_budget_with_validated_clock_and_dedup(
+            workload_id,
+            destination,
+            clock_outcome.effective_wall_ms,
+            raw_bytes,
+            high_entropy_bytes,
+            high_entropy_bits,
+            exempt_artifacts,
+            exempt_artifact_bytes,
+            exempt_uuids,
+            exempt_uuid_bytes,
+            fragments,
+            newly_exempt_digests,
+            dedup_hit_digests,
+        )?;
+        Ok((verdict, snap, clock_outcome))
+    }
+
+    /// Charge covert entropy/chunks, exempted artifact/UUID quotas, and bounded digest-LRU updates
+    /// using an already-validated monotonic `effective_now_ms` returned by
+    /// `advance_and_validate_clock` (avoiding double-evaluating `evaluate_clock_step`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn charge_budget_with_validated_clock_and_dedup(
+        &mut self,
+        workload_id: &str,
+        destination: &str,
+        effective_now_ms: u64,
+        raw_bytes: u64,
+        high_entropy_bytes: u64,
+        high_entropy_bits: u64,
+        exempt_artifacts: u64,
+        exempt_artifact_bytes: u64,
+        exempt_uuids: u64,
+        exempt_uuid_bytes: u64,
+        fragments: &[String],
+        newly_exempt_digests: &[[u8; 32]],
+        dedup_hit_digests: &[[u8; 32]],
+    ) -> Result<(Result<(), String>, BudgetSnapshot)> {
+        if self.handed_off {
+            return Err(anyhow!("WAL store handed off to successor"));
+        }
+        if wal_next_seq(self.seq).is_none() {
+            return Err(anyhow!("WAL sequence overflow"));
+        }
+
+        let effective_now_ms = effective_now_ms.max(self.high_water_wall_ms);
+        let key = dest_key(workload_id, destination);
+
         let chunk_count = if high_entropy_bytes > 0 {
             fragments.len().min(4) as u64
         } else {
@@ -1540,7 +1816,7 @@ impl PersistentStateStore {
                 )
             };
 
-            let cur_burst = st.burst_bits_at(now_ms, self.policy.burst_window_ms);
+            let cur_burst = st.burst_bits_at(effective_now_ms, self.policy.burst_window_ms);
             let next_burst = cur_burst.saturating_add(eff_he_bits);
             let next_p_bytes = st.persistent_entropy_bytes.saturating_add(eff_he_bytes);
             let next_p_bits = st.persistent_entropy_bits.saturating_add(eff_he_bits);
@@ -1656,7 +1932,7 @@ impl PersistentStateStore {
         };
         let op = WalOp::RecordEgress {
             key: key.clone(),
-            timestamp_ms: now_ms,
+            timestamp_ms: effective_now_ms,
             raw_bytes,
             high_entropy_bytes: effective_he_bytes,
             high_entropy_bits: effective_he_bits,
@@ -1719,24 +1995,39 @@ impl PersistentStateStore {
         let wal_seq_matches = grant.wal_seq == self.seq;
         let grant_already_used = self.used_unlock_grant_ids.contains(&grant.grant_id);
 
-        let auth = authorize_unlock_destination(UnlockAuthInput {
-            sig_valid,
-            format_valid,
-            issued_at_unix: grant.issued_at_unix,
-            expires_at_unix: grant.expires_at_unix,
-            now_unix,
-            target_matches,
-            head_hash_matches,
-            wal_seq_matches,
-            grant_already_used,
-            currently_locked,
-        });
+        let wal_high_water_unix = self.high_water_wall_ms / 1_000;
+        let max_backward_jitter_secs = self.policy.max_clock_backward_jitter_ms / 1_000;
+        let auth = match authorize_unlock_destination_with_clock_guard(
+            UnlockAuthInput {
+                sig_valid,
+                format_valid,
+                issued_at_unix: grant.issued_at_unix,
+                expires_at_unix: grant.expires_at_unix,
+                now_unix,
+                target_matches,
+                head_hash_matches,
+                wal_seq_matches,
+                grant_already_used,
+                currently_locked,
+            },
+            wal_high_water_unix,
+            max_backward_jitter_secs,
+        ) {
+            Ok(outcome) => outcome,
+            Err(clock_err) => {
+                self.clock_rollback_events = self.clock_rollback_events.saturating_add(1);
+                return Err(anyhow!(
+                    "unlock_destination rejected (fail-closed): {clock_err}"
+                ));
+            }
+        };
         if !auth.authorized {
             return Err(anyhow!(
                 "unlock_destination rejected (fail-closed): {:?}",
                 auth.error
             ));
         }
+        let effective_now_unix = now_unix.max(wal_high_water_unix);
 
         let ledger_path = audit_ledger_path.map(Path::to_path_buf).unwrap_or_else(|| {
             self.wal_path
@@ -1756,15 +2047,37 @@ impl PersistentStateStore {
             grant_id: grant.grant_id.clone(),
             key_id: grant.key_id.clone(),
             reason: grant.reason.clone(),
-            unlocked_at_unix: now_unix,
+            unlocked_at_unix: effective_now_unix,
             grant_sha256: grant_sha256.clone(),
             prior_wal_head_hash: prior_wal_head_hash.clone(),
         };
 
-        // Deterministically pre-compute the exact post-unlock WAL seq & entry hash so the durable
-        // audit record can be written and synced FIRST (`R1-08` audit-before-unlock atomicity).
+        // Deterministically pre-compute the exact post-unlock WAL seq, entry hash, and serialized
+        // WAL entry bytes BEFORE writing any audit record so both WAL sequence overflow and the
+        // 64 MiB hard cap fail closed with zero audit record written (`R1-08`, `R2A-05`).
         let new_wal_seq = wal_next_seq(self.seq).ok_or_else(|| anyhow!("WAL sequence overflow"))?;
         let new_wal_head_hash = compute_wal_hash(new_wal_seq, &self.head_hash, &op)?;
+        let preflight_entry = WalEntry {
+            seq: new_wal_seq,
+            prev_hash: self.head_hash.clone(),
+            entry_hash: new_wal_head_hash.clone(),
+            op: op.clone(),
+        };
+        let mut preflight_buf = Vec::new();
+        if self.needs_leading_newline {
+            preflight_buf.push(b'\n');
+        }
+        serde_json::to_writer(&mut preflight_buf, &preflight_entry)?;
+        preflight_buf.push(b'\n');
+        if !wal_wal_size_allowed(
+            self.wal_bytes_approx
+                .saturating_add(preflight_buf.len() as u64),
+        ) {
+            return Err(anyhow!(
+                "WAL would exceed 64 MiB limit; compact WAL and re-sign unlock grant against the new WAL head"
+            ));
+        }
+
         let audit_seq = prev_audit_seq
             .checked_add(1)
             .ok_or_else(|| anyhow!("unlock audit ledger sequence overflow"))?;
@@ -1778,7 +2091,7 @@ impl PersistentStateStore {
             workload_id: grant.workload_id.clone(),
             destination: grant.destination.clone(),
             reason: grant.reason.clone(),
-            unlocked_at_unix: now_unix,
+            unlocked_at_unix: effective_now_unix,
             grant_sha256: grant_sha256.clone(),
             prior_wal_head_hash: prior_wal_head_hash.clone(),
             prior_wal_seq,
@@ -1801,7 +2114,7 @@ impl PersistentStateStore {
             workload_id: grant.workload_id.clone(),
             destination: grant.destination.clone(),
             reason: grant.reason.clone(),
-            unlocked_at_unix: now_unix,
+            unlocked_at_unix: effective_now_unix,
             grant_sha256,
             prior_wal_head_hash,
             prior_wal_seq,
@@ -1832,20 +2145,57 @@ impl PersistentStateStore {
         if self.handed_off {
             return Err(anyhow!("WAL store handed off to successor"));
         }
-        let next_seq = wal_next_seq(self.seq).ok_or_else(|| anyhow!("WAL sequence overflow"))?;
-        let entry_hash = compute_wal_hash(next_seq, &self.head_hash, &op)?;
-        let entry = WalEntry {
-            seq: next_seq,
-            prev_hash: self.head_hash.clone(),
-            entry_hash: entry_hash.clone(),
-            op: op.clone(),
-        };
-        let mut buf = Vec::new();
-        if self.needs_leading_newline {
+        let encode_entry = |cur_seq: u64,
+                            cur_head_hash: &str,
+                            needs_leading_newline: bool,
+                            op: &WalOp|
+         -> Result<(u64, String, Vec<u8>)> {
+            let next_seq = wal_next_seq(cur_seq).ok_or_else(|| anyhow!("WAL sequence overflow"))?;
+            let entry_hash = compute_wal_hash(next_seq, cur_head_hash, op)?;
+            let entry = WalEntry {
+                seq: next_seq,
+                prev_hash: cur_head_hash.to_string(),
+                entry_hash: entry_hash.clone(),
+                op: op.clone(),
+            };
+            let mut buf = Vec::new();
+            if needs_leading_newline {
+                buf.push(b'\n');
+            }
+            serde_json::to_writer(&mut buf, &entry)?;
             buf.push(b'\n');
+            Ok((next_seq, entry_hash, buf))
+        };
+
+        let (mut next_seq, mut entry_hash, mut buf) =
+            encode_entry(self.seq, &self.head_hash, self.needs_leading_newline, &op)?;
+
+        // Pre-write 64 MiB hard-cap guard: compact BEFORE writing if appending `buf` would
+        // exceed `MAX_WAL_BYTES`, then re-encode against the compacted WAL head and fail closed
+        // if even after compaction the write would exceed `MAX_WAL_BYTES`.
+        // Silent pre-write compaction is forbidden for `WalOp::UnlockDestination` because it
+        // would shift `seq`/`prev_hash` out from under the already-fsynced audit record (`R2A-05`).
+        if !wal_wal_size_allowed(self.wal_bytes_approx.saturating_add(buf.len() as u64)) {
+            if matches!(op, WalOp::UnlockDestination { .. }) {
+                return Err(anyhow!(
+                    "WAL would exceed 64 MiB limit; compact WAL and re-sign unlock grant against the new WAL head"
+                ));
+            }
+            self.compact()?;
+            let rebuilt = encode_entry(self.seq, &self.head_hash, self.needs_leading_newline, &op)?;
+            next_seq = rebuilt.0;
+            entry_hash = rebuilt.1;
+            buf = rebuilt.2;
+            if !wal_wal_size_allowed(self.wal_bytes_approx.saturating_add(buf.len() as u64)) {
+                return Err(anyhow!(
+                    "WAL append would exceed {} byte hard limit even after compaction (current={} + entry={})",
+                    MAX_WAL_BYTES,
+                    self.wal_bytes_approx,
+                    buf.len()
+                ));
+            }
         }
-        serde_json::to_writer(&mut buf, &entry)?;
-        buf.push(b'\n');
+
         // Single `write_all` with O_APPEND keeps each WAL record atomic against SIGKILL tearing.
         self.wal_file.write_all(&buf)?;
         self.needs_leading_newline = false;
@@ -1887,16 +2237,45 @@ impl PersistentStateStore {
             &mut self.tainted_hashes,
             &mut self.destinations,
             &mut self.used_unlock_grant_ids,
+            &mut self.high_water_wall_ms,
             &op,
             &self.policy,
         );
         self.seq = next_seq;
         self.head_hash = entry_hash;
         self.entries_since_compact += 1;
-        if self.policy.max_wal_entries > 0
-            && self.entries_since_compact >= self.policy.max_wal_entries
-        {
+        self.wal_bytes_approx = self.wal_bytes_approx.saturating_add(buf.len() as u64);
+
+        // Post-write auto-compaction uses bytes added SINCE the last compaction so a large
+        // compacted snapshot never triggers thrashing compaction on every subsequent append.
+        let bytes_since_compact = self
+            .wal_bytes_approx
+            .saturating_sub(self.last_compacted_bytes);
+        let wal_dec = evaluate_wal_compaction_and_warning(
+            self.entries_since_compact,
+            self.policy.max_wal_entries,
+            bytes_since_compact,
+            self.policy.wal_compact_bytes,
+            0,
+            MAX_WAL_BYTES,
+        );
+        if wal_dec.should_compact {
             self.compact()?;
+        }
+        let post_dec = evaluate_wal_compaction_and_warning(
+            self.entries_since_compact,
+            self.policy.max_wal_entries,
+            self.wal_bytes_approx,
+            self.policy.wal_compact_bytes,
+            self.policy.wal_warn_bytes,
+            MAX_WAL_BYTES,
+        );
+        if post_dec.warn_high_watermark {
+            self.wal_size_warnings = self.wal_size_warnings.saturating_add(1);
+            eprintln!(
+                "WARN veil-proxy: WAL size {} bytes reached warning threshold {} bytes (hard limit {} bytes)",
+                self.wal_bytes_approx, self.policy.wal_warn_bytes, MAX_WAL_BYTES
+            );
         }
         Ok(())
     }
@@ -1915,6 +2294,7 @@ fn apply_op(
     tainted: &mut BTreeMap<String, TaintRecord>,
     dests: &mut BTreeMap<String, DestinationState>,
     used_unlock_grant_ids: &mut BTreeSet<String>,
+    high_water_wall_ms: &mut u64,
     op: &WalOp,
     policy: &BudgetPolicy,
 ) {
@@ -1923,9 +2303,12 @@ fn apply_op(
             tainted: t_list,
             destinations: d_map,
             used_unlock_grant_ids: used_ids,
+            high_water_wall_ms: snap_hw_ms,
         } => {
+            *high_water_wall_ms = (*high_water_wall_ms).max(*snap_hw_ms);
             tainted.clear();
             for rec in t_list {
+                *high_water_wall_ms = (*high_water_wall_ms).max(rec.recorded_at_ms);
                 tainted.insert(rec.content_sha256.clone(), rec.clone());
             }
             used_unlock_grant_ids.clear();
@@ -1934,6 +2317,9 @@ fn apply_op(
             }
             dests.clear();
             for (k, c) in d_map {
+                for &(ts, _) in &c.burst_events {
+                    *high_water_wall_ms = (*high_water_wall_ms).max(ts);
+                }
                 let lock_step = wal_step_persistent_lock(
                     c.persistent_locked,
                     c.persistent_entropy_bytes,
@@ -1972,9 +2358,16 @@ fn apply_op(
             }
         }
         WalOp::RecordTaint(rec) => {
+            *high_water_wall_ms = (*high_water_wall_ms).max(rec.recorded_at_ms);
             tainted.insert(rec.content_sha256.clone(), rec.clone());
         }
-        WalOp::UnlockDestination { key, grant_id, .. } => {
+        WalOp::UnlockDestination {
+            key,
+            grant_id,
+            unlocked_at_unix,
+            ..
+        } => {
+            *high_water_wall_ms = (*high_water_wall_ms).max(unlocked_at_unix.saturating_mul(1_000));
             used_unlock_grant_ids.insert(grant_id.clone());
             if let Some(st) = dests.get_mut(key) {
                 st.persistent_locked = false;
@@ -2004,6 +2397,7 @@ fn apply_op(
             exempt_dedup_new_digests,
             exempt_dedup_hit_digests,
         } => {
+            *high_water_wall_ms = (*high_water_wall_ms).max(*timestamp_ms);
             let st = dests.entry(key.clone()).or_insert_with(|| {
                 DestinationState::with_lru_capacity(policy.exempt_dedup_lru_capacity)
             });
@@ -2660,6 +3054,7 @@ mod tests {
     fn taint_and_budget_survive_session_reset_and_restart() {
         let dir = tempdir().unwrap();
         let helper_payload = b"export_helper_payload_from_session_1";
+        let base_ms = now_epoch_ms();
 
         // Session 1: record taint and consume part of budget
         {
@@ -2678,7 +3073,7 @@ mod tests {
                 .evaluate_and_charge_budget(
                     "agent-1",
                     "api.allowed.invalid",
-                    1_000,
+                    base_ms + 1_000,
                     64,
                     16,
                     50,
@@ -2703,7 +3098,7 @@ mod tests {
                 .evaluate_and_charge_budget(
                     "agent-1",
                     "api.allowed.invalid",
-                    36_000_000,
+                    base_ms + 36_000_000,
                     64,
                     20,
                     60,
@@ -2722,6 +3117,7 @@ mod tests {
     fn wal_torn_tail_recovery_preserves_taint_budgets_persistent_locked_and_windows() {
         let dir = tempdir().unwrap();
         let taint_payload = b"top_secret_staging_artifact_v55";
+        let base_ms = now_epoch_ms();
         let (expected_seq, expected_head_hash);
 
         {
@@ -2749,7 +3145,7 @@ mod tests {
                 .evaluate_and_charge_budget(
                     "agent-mini",
                     "api.upstream.invalid",
-                    1_000,
+                    base_ms + 1_000,
                     64,
                     20,
                     60,
@@ -2762,7 +3158,7 @@ mod tests {
                 .evaluate_and_charge_budget(
                     "agent-mini",
                     "api.upstream.invalid",
-                    90_000,
+                    base_ms + 90_000,
                     64,
                     16,
                     50,
@@ -2832,7 +3228,7 @@ mod tests {
             win.iter().cloned().collect::<Vec<_>>(),
             vec!["frag_alpha".to_string(), "frag_beta".to_string()]
         );
-        let snap = recovered.snapshot("agent-mini", "api.upstream.invalid", 90_000);
+        let snap = recovered.snapshot("agent-mini", "api.upstream.invalid", base_ms + 90_000);
         assert_eq!(snap.persistent_entropy_bytes, 36);
         assert_eq!(snap.persistent_entropy_bits, 110);
 
@@ -2841,7 +3237,7 @@ mod tests {
             .evaluate_and_charge_budget(
                 "agent-mini",
                 "api.upstream.invalid",
-                120_000,
+                base_ms + 120_000,
                 32,
                 0,
                 0,
@@ -3021,6 +3417,7 @@ mod tests {
     fn wal_recovery_fails_closed_on_newline_terminated_corrupt_tail_and_sole_compaction_snapshot() {
         // 1. `\n`-terminated corrupted final line (invalid JSON and invalid UTF-8) MUST fail closed.
         let base_dir = tempdir().unwrap();
+        let base_ms = now_epoch_ms();
         {
             let mut store =
                 PersistentStateStore::open(base_dir.path(), BudgetPolicy::default()).unwrap();
@@ -3037,7 +3434,7 @@ mod tests {
                 .evaluate_and_charge_budget(
                     "agent-1",
                     "api.example.invalid",
-                    1_000,
+                    base_ms + 1_000,
                     64,
                     30,
                     110,
@@ -3099,7 +3496,7 @@ mod tests {
                 .evaluate_and_charge_budget(
                     "agent-snap",
                     "api.snap.invalid",
-                    1_000,
+                    base_ms + 1_000,
                     64,
                     32,
                     120,
@@ -3205,6 +3602,7 @@ mod tests {
             tainted: Vec::new(),
             destinations: BTreeMap::new(),
             used_unlock_grant_ids: Vec::new(),
+            high_water_wall_ms: 0,
         };
         let prev_hash = "0".repeat(64);
         let snap_hash = compute_wal_hash(u64::MAX, &prev_hash, &snap_op).unwrap();
@@ -3480,5 +3878,387 @@ base_url = "https://[::1]:19443"
         assert_eq!(store.seq(), seq_before);
         assert_eq!(store.head_hash(), head_before);
         assert_eq!(fs::read(store.wal_path()).unwrap(), wal_before);
+    }
+
+    #[test]
+    fn r1_04_wal_anti_thrashing_and_prewrite_compact_64mib_guards() {
+        // Part A: Anti-thrashing — a compacted snapshot larger than `wal_compact_bytes` MUST NOT
+        // trigger compaction on every subsequent append; compaction fires only once delta bytes
+        // since the last compaction reach `wal_compact_bytes`.
+        {
+            let dir = tempdir().unwrap();
+            let policy = BudgetPolicy {
+                max_wal_entries: 100_000,
+                wal_compact_bytes: 2_048,
+                wal_warn_bytes: 64 * 1024,
+                ..BudgetPolicy::default()
+            };
+            let mut store = PersistentStateStore::open(dir.path(), policy).unwrap();
+            for i in 0..30u64 {
+                store
+                    .record_taint(
+                        format!("taint-secret-payload-{i:04}-padding").as_bytes(),
+                        "sess-thrash",
+                        TrustLevel::Untrusted,
+                        SensitivityLevel::Sensitive,
+                        &format!("label-{i:04}-{}", "p".repeat(120)),
+                    )
+                    .unwrap();
+            }
+            store.compact().unwrap();
+            let snapshot_bytes = store.wal_file_bytes();
+            assert!(
+                snapshot_bytes > 2_048,
+                "compacted snapshot must exceed wal_compact_bytes to test anti-thrashing (got {snapshot_bytes})"
+            );
+            let compactions_before = store.compaction_count();
+
+            // Append 4 small benign egress records (~1 KiB total < 2_048 delta threshold).
+            let t0 = now_epoch_ms();
+            for i in 0..4u64 {
+                let (verdict, _) = store
+                    .evaluate_and_charge_budget(
+                        "anti-thrash-agent",
+                        "https://api.example.invalid",
+                        t0 + i * 100,
+                        32,
+                        0,
+                        0,
+                        &[],
+                    )
+                    .unwrap();
+                assert!(verdict.is_ok());
+            }
+            assert_eq!(
+                store.compaction_count(),
+                compactions_before,
+                "large compacted snapshot must NOT trigger thrashing compaction on every append"
+            );
+
+            // Continue appending until delta bytes exceed 2_048 -> exactly one new compaction fires.
+            let mut step = 4u64;
+            while store.compaction_count() == compactions_before && step < 40 {
+                let (verdict, _) = store
+                    .evaluate_and_charge_budget(
+                        "anti-thrash-agent",
+                        "https://api.example.invalid",
+                        t0 + step * 100,
+                        32,
+                        0,
+                        0,
+                        &[],
+                    )
+                    .unwrap();
+                assert!(verdict.is_ok());
+                step += 1;
+            }
+            assert_eq!(
+                store.compaction_count(),
+                compactions_before + 1,
+                "delta-based compaction should trigger cleanly once bytes_since_compact >= wal_compact_bytes"
+            );
+        }
+
+        // Part B: Pre-write 64 MiB guard triggers compaction BEFORE writing and preserves chain continuity.
+        {
+            let dir = tempdir().unwrap();
+            let policy = BudgetPolicy {
+                max_wal_entries: 100_000,
+                wal_compact_bytes: 32 * 1024 * 1024,
+                wal_warn_bytes: 56 * 1024 * 1024,
+                ..BudgetPolicy::default()
+            };
+            let mut store = PersistentStateStore::open(dir.path(), policy.clone()).unwrap();
+            let t0 = 1_750_000_000_000u64;
+            let (r1, _) = store
+                .evaluate_and_charge_budget(
+                    "prewrite-agent",
+                    "https://api.example.invalid",
+                    t0,
+                    32,
+                    0,
+                    0,
+                    &[],
+                )
+                .unwrap();
+            assert!(r1.is_ok());
+            let compactions_before = store.compaction_count();
+
+            // Simulate WAL right at the 64 MiB hard ceiling before appending the next record.
+            store.wal_bytes_approx = MAX_WAL_BYTES - 16;
+            let (r2, _) = store
+                .evaluate_and_charge_budget(
+                    "prewrite-agent",
+                    "https://api.example.invalid",
+                    t0 + 1_000,
+                    32,
+                    0,
+                    0,
+                    &[],
+                )
+                .unwrap();
+            assert!(r2.is_ok());
+            assert_eq!(
+                store.compaction_count(),
+                compactions_before + 1,
+                "pre-write 64 MiB guard must trigger compaction before writing"
+            );
+            assert!(store.wal_file_bytes() <= MAX_WAL_BYTES);
+            drop(store);
+
+            // Reopen proves the hash chain remained 100% valid across pre-write compaction + append.
+            let mut reopened = PersistentStateStore::open(dir.path(), policy).unwrap();
+            assert_eq!(
+                reopened
+                    .snapshot("prewrite-agent", "https://api.example.invalid", t0 + 2_000)
+                    .total_requests,
+                2
+            );
+        }
+
+        // Part C: `compact()` and `append_op()` fail closed when snapshot/append would exceed MAX_WAL_BYTES
+        // without ever writing an oversized (>64 MiB) WAL to disk.
+        {
+            let dir = tempdir().unwrap();
+            let policy = BudgetPolicy {
+                max_wal_entries: 100_000,
+                wal_compact_bytes: 32 * 1024 * 1024,
+                wal_warn_bytes: 56 * 1024 * 1024,
+                ..BudgetPolicy::default()
+            };
+            let mut store = PersistentStateStore::open(dir.path(), policy).unwrap();
+            let t0 = 1_750_000_000_000u64;
+            let (r1, _) = store
+                .evaluate_and_charge_budget(
+                    "cap-agent",
+                    "https://api.example.invalid",
+                    t0,
+                    32,
+                    0,
+                    0,
+                    &[],
+                )
+                .unwrap();
+            assert!(r1.is_ok());
+            let wal_bytes_before = store.wal_file_bytes();
+            let seq_before = store.seq();
+
+            // Inject two 33 MiB in-memory taint records so the compacted snapshot itself exceeds 64 MiB.
+            let big_label = "x".repeat(33 * 1024 * 1024);
+            store.tainted_hashes.insert(
+                "a".repeat(64),
+                TaintRecord {
+                    content_sha256: "a".repeat(64),
+                    origin_session: "s1".to_string(),
+                    trust: TrustLevel::Untrusted,
+                    sensitivity: SensitivityLevel::HighlySensitive,
+                    label: big_label.clone(),
+                    recorded_at_ms: t0,
+                },
+            );
+            store.tainted_hashes.insert(
+                "b".repeat(64),
+                TaintRecord {
+                    content_sha256: "b".repeat(64),
+                    origin_session: "s2".to_string(),
+                    trust: TrustLevel::Untrusted,
+                    sensitivity: SensitivityLevel::HighlySensitive,
+                    label: big_label,
+                    recorded_at_ms: t0,
+                },
+            );
+
+            // 1. `compact()` must fail closed BEFORE calling `write_wal_atomic`.
+            let compact_err = store
+                .compact()
+                .expect_err("compact() must reject snapshot exceeding MAX_WAL_BYTES");
+            assert!(compact_err.to_string().contains("exceeds"));
+            assert_eq!(store.wal_file_bytes(), wal_bytes_before);
+            assert_eq!(store.seq(), seq_before);
+
+            // 2. Even if `compact()` succeeds right near 64 MiB, `append_op()` must fail closed
+            //    if `wal_bytes_approx + buf.len() > MAX_WAL_BYTES` after compaction.
+            store.tainted_hashes.remove(&"b".repeat(64));
+            if let Some(rec) = store.tainted_hashes.get_mut(&"a".repeat(64)) {
+                rec.label = "y".repeat((MAX_WAL_BYTES as usize) - 1_024);
+            }
+            store.wal_bytes_approx = MAX_WAL_BYTES - 16;
+            let append_err = store
+                .evaluate_and_charge_budget(
+                    "cap-agent",
+                    "https://api.example.invalid",
+                    t0 + 1_000,
+                    64,
+                    0,
+                    0,
+                    &["z".repeat(400)],
+                )
+                .expect_err(
+                    "append_op must fail closed when post-compaction append exceeds MAX_WAL_BYTES",
+                );
+            assert!(append_err.to_string().contains("hard limit"));
+            assert!(
+                store.wal_file_bytes() <= MAX_WAL_BYTES,
+                "on-disk WAL must NEVER exceed MAX_WAL_BYTES (got {})",
+                store.wal_file_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn r2a_05_unlock_destination_fails_closed_near_max_wal_bytes_without_audit_write() {
+        let dir = tempdir().unwrap();
+        let policy = BudgetPolicy {
+            persistent_max_entropy_bytes: 16,
+            persistent_max_entropy_bits: 64,
+            persistent_max_chunks: 1,
+            max_wal_entries: 100_000,
+            wal_compact_bytes: 32 * 1024 * 1024,
+            wal_warn_bytes: 56 * 1024 * 1024,
+            ..BudgetPolicy::default()
+        };
+        let mut store = PersistentStateStore::open(dir.path(), policy).unwrap();
+        let workload = "r2a-05-agent";
+        let dest = "https://api.example.invalid";
+        let t0 = 1_750_000_000_000u64;
+        let (verdict, _) = store
+            .evaluate_and_charge_budget(workload, dest, t0, 64, 40, 160, &["blob".to_string()])
+            .unwrap();
+        assert!(verdict.is_err());
+        assert!(store.is_persistent_locked(workload, dest));
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let now_unix = (t0 / 1_000) + 10;
+        let grant = UnlockDestinationGrantV1::sign_new(
+            "grant-r2a-05-near-cap".to_string(),
+            workload.to_string(),
+            dest.to_string(),
+            store.head_hash().to_string(),
+            store.seq(),
+            now_unix,
+            300,
+            "r2a-05 near-cap test".to_string(),
+            "ops-key-r2a05".to_string(),
+            &kp,
+        )
+        .unwrap();
+
+        let seq_before = store.seq();
+        let head_before = store.head_hash().to_string();
+        let compactions_before = store.compaction_count();
+        let audit_path = dir.path().join("r2a05-unlock-audit.jsonl");
+
+        // Push `wal_bytes_approx` right below `MAX_WAL_BYTES` so appending `WalOp::UnlockDestination`
+        // would cross `MAX_WAL_BYTES`.
+        store.wal_bytes_approx = MAX_WAL_BYTES - 32;
+
+        // 1. `unlock_destination` must fail closed BEFORE writing any audit record.
+        let err = store
+            .unlock_destination(
+                &grant,
+                kp.public_key().as_ref(),
+                Some("ops-key-r2a05"),
+                now_unix,
+                Some(&audit_path),
+            )
+            .expect_err("unlock_destination must fail closed when WAL would exceed 64 MiB");
+        assert!(
+            err.to_string().contains(
+                "WAL would exceed 64 MiB limit; compact WAL and re-sign unlock grant against the new WAL head"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !audit_path.exists(),
+            "zero audit record must be written when unlock_destination fails near MAX_WAL_BYTES"
+        );
+        assert!(store.is_persistent_locked(workload, dest));
+        assert_eq!(store.seq(), seq_before);
+        assert_eq!(store.head_hash(), head_before);
+        assert_eq!(store.compaction_count(), compactions_before);
+
+        // 2. Direct `append_op(WalOp::UnlockDestination { .. })` must ALSO forbid silent
+        //    pre-write compaction and fail closed without shifting `seq`/`head_hash`.
+        let direct_err = store
+            .append_op(WalOp::UnlockDestination {
+                key: dest_key(workload, dest),
+                grant_id: grant.grant_id.clone(),
+                key_id: grant.key_id.clone(),
+                reason: grant.reason.clone(),
+                unlocked_at_unix: now_unix,
+                grant_sha256: sha256_hex(b"grant"),
+                prior_wal_head_hash: head_before.clone(),
+            })
+            .expect_err("append_op(UnlockDestination) must forbid silent pre-write compaction");
+        assert!(
+            direct_err.to_string().contains(
+                "WAL would exceed 64 MiB limit; compact WAL and re-sign unlock grant against the new WAL head"
+            ),
+            "unexpected direct append_op error: {direct_err}"
+        );
+        assert_eq!(store.seq(), seq_before);
+        assert_eq!(store.head_hash(), head_before);
+        assert_eq!(store.compaction_count(), compactions_before);
+    }
+
+    #[test]
+    fn r2a_11_clock_zero_on_fresh_wal_fails_closed_as_rollback_attack() {
+        let dir = tempdir().unwrap();
+        let mut store = PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap();
+        assert_eq!(store.clock_rollback_events(), 0);
+
+        let outcome = store.advance_and_validate_clock(0).unwrap();
+        assert_eq!(outcome.kind, ClockStepKind::ClockRollbackAttack);
+        assert!(outcome.reject_fail_closed);
+        assert!(outcome.evict_upstream_pool);
+        assert_eq!(store.clock_rollback_events(), 1);
+
+        // Subsequent valid timestamp still works cleanly after rejecting epoch 0.
+        let ok_outcome = store.advance_and_validate_clock(1_750_000_000_000).unwrap();
+        assert_eq!(ok_outcome.kind, ClockStepKind::Normal);
+        assert!(!ok_outcome.reject_fail_closed);
+        assert_eq!(ok_outcome.effective_wall_ms, 1_750_000_000_000);
+    }
+
+    #[test]
+    fn r2b_05_bounded_digest_lru_set_capacity_shrink_grow_compaction_index_consistency() {
+        let k = |b: u8| [b; 32];
+        let mut lru = BoundedDigestLru::new(5);
+        for b in 1..=5u8 {
+            assert!(!lru.insert_or_touch(k(b)));
+        }
+        // Promote k(2) to MRU so order is [2, 5, 4, 3, 1].
+        assert!(lru.touch(&k(2)));
+        assert_eq!(lru.iter_mru(), vec![k(2), k(5), k(4), k(3), k(1)]);
+
+        // Shrink 5 -> 3 via `slab_lru_trim_to_capacity`: evicts 1 and 3, keeping [2, 5, 4].
+        lru.set_capacity(3);
+        assert_eq!(lru.capacity(), 3);
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.iter_mru(), vec![k(2), k(5), k(4)]);
+        assert!(!lru.contains(&k(1)));
+        assert!(!lru.contains(&k(3)));
+        assert!(lru.contains(&k(4)));
+
+        // O(1) touch on a relocated slot must resolve accurately and move k(4) to MRU.
+        assert!(lru.touch(&k(4)));
+        assert_eq!(lru.iter_mru(), vec![k(4), k(2), k(5)]);
+
+        // Grow 3 -> 5 and insert new keys without index/slot corruption.
+        lru.set_capacity(5);
+        assert_eq!(lru.capacity(), 5);
+        assert!(!lru.insert_or_touch(k(6)));
+        assert!(!lru.insert_or_touch(k(7)));
+        assert_eq!(lru.len(), 5);
+        assert!(lru.touch(&k(5)));
+        assert_eq!(lru.iter_mru(), vec![k(5), k(7), k(6), k(4), k(2)]);
+
+        // Shrink to 0 disables deduplication and clears all state.
+        lru.set_capacity(0);
+        assert_eq!(lru.capacity(), 0);
+        assert!(lru.is_empty());
+        assert!(!lru.contains(&k(5)));
+        assert!(!lru.insert_or_touch(k(8)));
     }
 }

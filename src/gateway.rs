@@ -49,10 +49,25 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio_rustls::TlsConnector;
+use veil_formal_model::{
+    evaluate_upstream_pool_conn, should_retry_upstream_transient, ClockStepKind,
+};
+
+const UPSTREAM_POOL_MAX_AGE_MS: u64 = 300_000;
+const UPSTREAM_POOL_MAX_IDLE_MS: u64 = 60_000;
+const UPSTREAM_TRANSIENT_MAX_RETRIES: u8 = 2;
+const UPSTREAM_TRANSIENT_HARD_MAX_RETRIES: u8 = 2;
+const UPSTREAM_RETRY_BACKOFFS_MS: [u64; 2] = [25, 75];
+
+struct PooledSender {
+    sender: client_http1::SendRequest<Full<Bytes>>,
+    created_at: Instant,
+    last_used_at: Instant,
+}
 
 /// Streaming or buffered response body served by `veil-proxy`.
 pub enum GatewayBody {
@@ -111,6 +126,9 @@ pub struct GatewayConfig {
     pub inspect_responses: bool,
     pub tls: UpstreamTlsConfig,
     pub budget_policy: BudgetPolicy,
+    /// Test-only opt-in allowing `x-veil-sim-time-ms` to override wall-clock time.
+    /// NEVER configurable via CLI flags or TOML; production always runs with `false`.
+    pub allow_synthetic_clock_for_tests: bool,
 }
 
 impl Default for GatewayConfig {
@@ -126,6 +144,7 @@ impl Default for GatewayConfig {
             inspect_responses: false,
             tls: UpstreamTlsConfig::default(),
             budget_policy: BudgetPolicy::default(),
+            allow_synthetic_clock_for_tests: false,
         }
     }
 }
@@ -151,7 +170,7 @@ pub struct GatewayState {
     pub pacer: Option<Arc<ConstantRatePacer>>,
     pub telemetry: Arc<TelemetrySink>,
     tls_connector: Option<TlsConnector>,
-    upstream_pool: Mutex<Vec<client_http1::SendRequest<Full<Bytes>>>>,
+    upstream_pool: Mutex<Vec<PooledSender>>,
 }
 
 impl GatewayState {
@@ -238,23 +257,84 @@ impl GatewayState {
         }))
     }
 
-    fn take_pooled_sender(&self) -> Option<client_http1::SendRequest<Full<Bytes>>> {
-        let mut pool = self.upstream_pool.lock().ok()?;
-        while let Some(sender) = pool.pop() {
-            if !sender.is_closed() {
-                return Some(sender);
-            }
+    /// Flush all pooled upstream keep-alive connections (e.g., on host sleep-wake,
+    /// clock rollback, or transient upstream disconnect) and record eviction metrics.
+    pub fn flush_upstream_pool(&self) -> usize {
+        let evicted = self
+            .upstream_pool
+            .lock()
+            .map(|mut pool| {
+                let n = pool.len();
+                pool.clear();
+                n
+            })
+            .unwrap_or(0);
+        if evicted > 0 {
+            self.telemetry.record_upstream_pool_eviction(evicted as u64);
         }
-        None
+        evicted
     }
 
-    fn return_pooled_sender(&self, sender: client_http1::SendRequest<Full<Bytes>>) {
-        if sender.is_closed() {
+    pub fn upstream_pool_len(&self) -> usize {
+        self.upstream_pool.lock().map(|p| p.len()).unwrap_or(0)
+    }
+
+    fn take_pooled_sender(&self, sleep_wake_evict: bool) -> (Option<PooledSender>, usize) {
+        if sleep_wake_evict {
+            let evicted = self.flush_upstream_pool();
+            return (None, evicted);
+        }
+        let now = Instant::now();
+        let mut evicted = 0usize;
+        let selected = {
+            let Ok(mut pool) = self.upstream_pool.lock() else {
+                return (None, 0);
+            };
+            let mut chosen = None;
+            while let Some(entry) = pool.pop() {
+                let age_ms = now.saturating_duration_since(entry.created_at).as_millis() as u64;
+                let idle_ms = now
+                    .saturating_duration_since(entry.last_used_at)
+                    .as_millis() as u64;
+                if evaluate_upstream_pool_conn(
+                    age_ms,
+                    idle_ms,
+                    UPSTREAM_POOL_MAX_AGE_MS,
+                    UPSTREAM_POOL_MAX_IDLE_MS,
+                    false,
+                ) {
+                    chosen = Some(entry);
+                    break;
+                }
+                evicted += 1;
+            }
+            chosen
+        };
+        if evicted > 0 {
+            self.telemetry.record_upstream_pool_eviction(evicted as u64);
+        }
+        (selected, evicted)
+    }
+
+    fn return_pooled_sender(&self, mut entry: PooledSender) {
+        let now = Instant::now();
+        let age_ms = now.saturating_duration_since(entry.created_at).as_millis() as u64;
+        if entry.sender.is_closed()
+            || !evaluate_upstream_pool_conn(
+                age_ms,
+                0,
+                UPSTREAM_POOL_MAX_AGE_MS,
+                UPSTREAM_POOL_MAX_IDLE_MS,
+                false,
+            )
+        {
+            self.telemetry.record_upstream_pool_eviction(1);
             return;
         }
+        entry.last_used_at = now;
         if let Ok(mut pool) = self.upstream_pool.lock() {
             if pool.len() < 16 {
-                pool.push(sender);
+                pool.push(entry);
             }
         }
     }
@@ -694,12 +774,15 @@ async fn handle_request(
         .get("accept")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let synthetic_clock_ms = req
-        .headers()
-        .get("x-veil-sim-time-ms")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-    let now_ms = synthetic_clock_ms.unwrap_or_else(now_epoch_ms);
+    let synthetic_clock_ms = if state.config.allow_synthetic_clock_for_tests {
+        req.headers()
+            .get("x-veil-sim-time-ms")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+    } else {
+        None
+    };
+    let raw_now_ms = synthetic_clock_ms.unwrap_or_else(now_epoch_ms);
 
     // Collect full body with strict upper bound BEFORE opening any upstream connection (Inspect-Before-Forward)
     let max_bytes = state.scanner.max_body_bytes();
@@ -713,7 +796,7 @@ async fn handle_request(
                 DecisionKind::DenyFailClosed,
                 StatusCode::BAD_REQUEST,
                 "body_read_error".to_string(),
-                now_ms,
+                raw_now_ms,
             ));
         };
         if let Some(chunk) = frame.data_ref() {
@@ -724,7 +807,7 @@ async fn handle_request(
                     DecisionKind::DenyFailClosed,
                     StatusCode::PAYLOAD_TOO_LARGE,
                     format!("payload_exceeds_limit:{max_bytes}"),
-                    now_ms,
+                    raw_now_ms,
                 ));
             }
             raw_body.extend_from_slice(chunk);
@@ -732,6 +815,56 @@ async fn handle_request(
     }
 
     let req_hash = sha256_hex(&raw_body);
+
+    // 1a-bis. Ingress clock monotonicity & sleep-wake guard BEFORE step 1b capability verification,
+    // regardless of `enable_stealth_and_budget`.
+    let clock_outcome = {
+        let mut store = match state.store.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Ok(record_and_deny(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyFailClosed,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "state_store_poisoned".to_string(),
+                    raw_now_ms,
+                ));
+            }
+        };
+        match store.advance_and_validate_clock(raw_now_ms) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                return Ok(record_and_deny(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyFailClosed,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("wal_persistence_error:{e}"),
+                    raw_now_ms,
+                ));
+            }
+        }
+    };
+    if clock_outcome.kind == ClockStepKind::SleepWakeForward {
+        state.telemetry.record_sleep_wake_event();
+    }
+    if clock_outcome.evict_upstream_pool {
+        state.flush_upstream_pool();
+    }
+    if clock_outcome.reject_fail_closed {
+        state.telemetry.record_clock_rollback_rejection();
+        return Ok(record_and_deny(
+            &state,
+            req_hash,
+            DecisionKind::DenyFailClosed,
+            StatusCode::FORBIDDEN,
+            "clock_rollback_detected".to_string(),
+            clock_outcome.effective_wall_ms,
+        ));
+    }
+    let now_ms = clock_outcome.effective_wall_ms;
 
     // 1b. Cross-Layer Kill-Switch revocation check (INV-8.1) & Capability/Taint enforcement (INV-8.2)
     let mut effective_session_id = session_header.clone();
@@ -928,7 +1061,8 @@ async fn handle_request(
     let taint_hit = {
         let store = match state.store.lock() {
             Ok(g) => g,
-            Err(_) => {
+            Err(poisoned) => {
+                drop(poisoned);
                 return Ok(record_and_deny(
                     &state,
                     req_hash,
@@ -965,7 +1099,20 @@ async fn handle_request(
             rem_uuid_bytes,
             dedup_lru,
         ) = {
-            let store = state.store.lock().unwrap();
+            let store = match state.store.lock() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    drop(poisoned);
+                    return Ok(record_and_deny(
+                        &state,
+                        req_hash,
+                        DecisionKind::DenyFailClosed,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "state_store_poisoned".to_string(),
+                        now_ms,
+                    ));
+                }
+            };
             let win = store.window_for(&state.config.workload_id, &state.config.upstream_id);
             let (rc, rb) = store.remaining_exempt_artifact_budget(
                 &state.config.workload_id,
@@ -1017,8 +1164,21 @@ async fn handle_request(
         dedup_hit_digests.extend_from_slice(&analysis.dedup_hit_uuid_digests);
 
         let budget_res = {
-            let mut store = state.store.lock().unwrap();
-            store.evaluate_and_charge_budget_with_dedup(
+            let mut store = match state.store.lock() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    drop(poisoned);
+                    return Ok(record_and_deny(
+                        &state,
+                        req_hash,
+                        DecisionKind::DenyFailClosed,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "state_store_poisoned".to_string(),
+                        now_ms,
+                    ));
+                }
+            };
+            store.charge_budget_with_validated_clock_and_dedup(
                 &state.config.workload_id,
                 &state.config.upstream_id,
                 now_ms,
@@ -1036,17 +1196,19 @@ async fn handle_request(
         };
 
         match budget_res {
-            Ok((Ok(()), snap)) => snap,
-            Ok((Err(reason), snap)) => {
-                return Ok(record_and_deny_with_snapshot(
-                    &state,
-                    req_hash,
-                    DecisionKind::DenyBudget,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    reason,
-                    snap,
-                ));
-            }
+            Ok((verdict, snap)) => match verdict {
+                Ok(()) => snap,
+                Err(reason) => {
+                    return Ok(record_and_deny_with_snapshot(
+                        &state,
+                        req_hash,
+                        DecisionKind::DenyBudget,
+                        StatusCode::TOO_MANY_REQUESTS,
+                        reason,
+                        snap,
+                    ));
+                }
+            },
             Err(e) => {
                 return Ok(record_and_deny(
                     &state,
@@ -1059,7 +1221,20 @@ async fn handle_request(
             }
         }
     } else {
-        let mut store = state.store.lock().unwrap();
+        let mut store = match state.store.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Ok(record_and_deny(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyFailClosed,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "state_store_poisoned".to_string(),
+                    now_ms,
+                ));
+            }
+        };
         store.snapshot(&state.config.workload_id, &state.config.upstream_id, now_ms)
     };
 
@@ -1235,7 +1410,20 @@ async fn handle_request(
 
     let resp_hash = sha256_hex(&resp_buf);
     let seq = {
-        let mut chain = state.chain.lock().unwrap();
+        let mut chain = match state.chain.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Ok(record_and_deny_with_snapshot(
+                    &state,
+                    req_hash,
+                    DecisionKind::DenyFailClosed,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "audit_chain_poisoned".to_string(),
+                    budget_snapshot,
+                ));
+            }
+        };
         chain
             .append(
                 req_hash.clone(),
@@ -1276,7 +1464,7 @@ async fn forward_to_fixed_upstream(
     req_hash: &str,
     raw_body: Vec<u8>,
     injected_headers: Vec<(String, zeroize::Zeroizing<String>)>,
-) -> std::result::Result<(Response<Incoming>, client_http1::SendRequest<Full<Bytes>>), String> {
+) -> std::result::Result<(Response<Incoming>, PooledSender), String> {
     let base_uri: Uri = state
         .config
         .upstream_base_url
@@ -1293,51 +1481,153 @@ async fn forward_to_fixed_upstream(
     } else {
         host.to_string()
     };
+    let body_bytes = Bytes::from(raw_body);
 
-    let mut up_builder = Request::builder()
-        .method(method)
-        .uri(path_and_query)
-        .header("host", host_header)
-        .header("content-type", "application/json")
-        .header("x-veil-proxy-checked", "complete_no_finding")
-        .header("x-veil-request-sha256", req_hash);
-    if let Some(acc) = accept_header {
-        if let Ok(v) = HeaderValue::from_str(acc) {
-            up_builder = up_builder.header("accept", v);
+    let build_up_req = || -> std::result::Result<Request<Full<Bytes>>, String> {
+        let mut up_builder = Request::builder()
+            .method(method.clone())
+            .uri(path_and_query)
+            .header("host", &host_header)
+            .header("content-type", "application/json")
+            .header("x-veil-proxy-checked", "complete_no_finding")
+            .header("x-veil-request-sha256", req_hash);
+        if let Some(acc) = accept_header {
+            if let Ok(v) = HeaderValue::from_str(acc) {
+                up_builder = up_builder.header("accept", v);
+            }
         }
-    }
-    for (hname, hval) in injected_headers {
-        if let Ok(val) = HeaderValue::from_str(hval.as_str()) {
-            up_builder = up_builder.header(hname, val);
+        for (hname, hval) in &injected_headers {
+            if let Ok(val) = HeaderValue::from_str(hval.as_str()) {
+                up_builder = up_builder.header(hname.as_str(), val);
+            }
         }
-    }
-    let up_req = up_builder
-        .body(Full::new(Bytes::from(raw_body)))
-        .map_err(|_| "upstream_request_build_failed".to_string())?;
-
-    // Try reusing a live pooled HTTP/HTTPS keep-alive sender for this fixed upstream first.
-    let mut sender = None;
-    while let Some(mut candidate) = state.take_pooled_sender() {
-        if candidate.ready().await.is_ok() {
-            sender = Some(candidate);
-            break;
-        }
-    }
-
-    let mut sender = match sender {
-        Some(s) => s,
-        None => open_fresh_upstream_sender(state, scheme, host, port).await?,
+        up_builder
+            .body(Full::new(body_bytes.clone()))
+            .map_err(|_| "upstream_request_build_failed".to_string())
     };
 
+    let mut had_transient_recovery = false;
+    let mut retry_attempt: u8 = 0;
+    let is_idempotent_method = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+
+    // 1. Try reusing a fresh pooled HTTP/HTTPS keep-alive sender first.
+    //    Routine idle/age evictions in `take_pooled_sender` are normal pool hygiene and do NOT
+    //    count as transient recoveries; only actual socket errors/retries set `had_transient_recovery`.
+    loop {
+        let (maybe_candidate, _aged_evicted) = state.take_pooled_sender(false);
+        let Some(mut candidate) = maybe_candidate else {
+            break;
+        };
+        let ready_ok = !candidate.sender.is_closed()
+            && matches!(
+                tokio::time::timeout(state.config.tls.connect_timeout, candidate.sender.ready(),)
+                    .await,
+                Ok(Ok(()))
+            );
+        if !ready_ok {
+            // Peer closed or stalled the idle socket BEFORE `send_request` (`before_request_committed = true`).
+            state.telemetry.record_upstream_pool_eviction(1);
+            if should_retry_upstream_transient(
+                retry_attempt,
+                UPSTREAM_TRANSIENT_MAX_RETRIES,
+                true,
+                UPSTREAM_TRANSIENT_HARD_MAX_RETRIES,
+            ) {
+                retry_attempt = retry_attempt.saturating_add(1);
+                had_transient_recovery = true;
+                continue;
+            }
+            return Err("upstream_request_failed".to_string());
+        }
+        let up_req = build_up_req()?;
+        match tokio::time::timeout(
+            state.config.tls.request_timeout,
+            candidate.sender.send_request(up_req),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                if had_transient_recovery {
+                    state.telemetry.record_upstream_transient_recovery();
+                }
+                return Ok((resp, candidate));
+            }
+            Ok(Err(err)) => {
+                // Strictly obey Kani Proof 31 (`should_retry_upstream_transient`):
+                // After `send_request` was invoked, ONLY treat as `before_request_committed = true`
+                // for strictly idempotent methods (`GET | HEAD | OPTIONS`) when hyper reports a
+                // clean closed connection (`err.is_closed() && !err.is_incomplete_message()`).
+                // Never replay `POST`/`PUT`/`DELETE`/`PATCH` or mid-response `incomplete_message`.
+                let before_request_committed =
+                    is_idempotent_method && err.is_closed() && !err.is_incomplete_message();
+                state.telemetry.record_upstream_pool_eviction(1);
+                state.flush_upstream_pool();
+                if should_retry_upstream_transient(
+                    retry_attempt,
+                    UPSTREAM_TRANSIENT_MAX_RETRIES,
+                    before_request_committed,
+                    UPSTREAM_TRANSIENT_HARD_MAX_RETRIES,
+                ) {
+                    retry_attempt = retry_attempt.saturating_add(1);
+                    had_transient_recovery = true;
+                    break;
+                }
+                return Err("upstream_request_failed".to_string());
+            }
+            Err(_) => {
+                state.telemetry.record_upstream_pool_eviction(1);
+                state.flush_upstream_pool();
+                return Err("upstream_request_timeout".to_string());
+            }
+        }
+    }
+
+    // 2. Open a fresh upstream connection with bounded transient connect/handshake retries
+    //    sharing `retry_attempt` with pool-eviction retries so total retries never exceed
+    //    `min(UPSTREAM_TRANSIENT_MAX_RETRIES, UPSTREAM_TRANSIENT_HARD_MAX_RETRIES)`.
+    let mut fresh = loop {
+        match open_fresh_upstream_sender(state, scheme, host, port).await {
+            Ok(sender) => break sender,
+            Err(err) => {
+                let transient_connect = err == "upstream_unreachable"
+                    || err == "upstream_connect_timeout"
+                    || err == "upstream_http1_handshake_failed";
+                if transient_connect
+                    && should_retry_upstream_transient(
+                        retry_attempt,
+                        UPSTREAM_TRANSIENT_MAX_RETRIES,
+                        true,
+                        UPSTREAM_TRANSIENT_HARD_MAX_RETRIES,
+                    )
+                {
+                    state.flush_upstream_pool();
+                    let backoff_ms = UPSTREAM_RETRY_BACKOFFS_MS
+                        .get(retry_attempt as usize)
+                        .copied()
+                        .unwrap_or(75);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    retry_attempt = retry_attempt.saturating_add(1);
+                    had_transient_recovery = true;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    };
+
+    let up_req = build_up_req()?;
     let resp = tokio::time::timeout(
         state.config.tls.request_timeout,
-        sender.send_request(up_req),
+        fresh.sender.send_request(up_req),
     )
     .await
     .map_err(|_| "upstream_request_timeout".to_string())?
     .map_err(|_| "upstream_request_failed".to_string())?;
 
-    Ok((resp, sender))
+    if had_transient_recovery {
+        state.telemetry.record_upstream_transient_recovery();
+    }
+    Ok((resp, fresh))
 }
 
 async fn open_fresh_upstream_sender(
@@ -1345,7 +1635,7 @@ async fn open_fresh_upstream_sender(
     scheme: &str,
     host: &str,
     port: u16,
-) -> std::result::Result<client_http1::SendRequest<Full<Bytes>>, String> {
+) -> std::result::Result<PooledSender, String> {
     let tcp = tokio::time::timeout(
         state.config.tls.connect_timeout,
         TcpStream::connect((host, port)),
@@ -1355,6 +1645,7 @@ async fn open_fresh_upstream_sender(
     .map_err(|_| "upstream_unreachable".to_string())?;
     let _ = tcp.set_nodelay(true);
 
+    let now = Instant::now();
     if scheme == "https" {
         let connector = state
             .tls_connector
@@ -1376,7 +1667,11 @@ async fn open_fresh_upstream_sender(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        Ok(sender)
+        Ok(PooledSender {
+            sender,
+            created_at: now,
+            last_used_at: now,
+        })
     } else {
         let (sender, conn) = client_http1::handshake(TokioIo::new(tcp))
             .await
@@ -1384,7 +1679,11 @@ async fn open_fresh_upstream_sender(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        Ok(sender)
+        Ok(PooledSender {
+            sender,
+            created_at: now,
+            last_used_at: now,
+        })
     }
 }
 
@@ -1720,7 +2019,9 @@ impl IndependentHttpSink {
                                         body_utf8: String::from_utf8_lossy(&bytes).into_owned(),
                                         authorization_header: auth,
                                     };
-                                    obs.lock().unwrap().push(rec);
+                                    if let Ok(mut guard) = obs.lock() {
+                                        guard.push(rec);
+                                    }
                                     Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(br#"{"ok":true}"#))))
                                 }
                             });
@@ -1740,7 +2041,10 @@ impl IndependentHttpSink {
     }
 
     pub fn snapshot(&self) -> Vec<SinkObservation> {
-        self.observations.lock().unwrap().clone()
+        self.observations
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub async fn shutdown(mut self) {
@@ -1796,7 +2100,17 @@ async fn handle_kill_switch_endpoint(
     match fabric.trigger_kill_switch(&event) {
         Ok(receipt) => {
             let snap = {
-                let mut store = state.store.lock().unwrap();
+                let mut store = match state.store.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => {
+                        drop(poisoned);
+                        return json_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            r#"{"blocked":true,"error":"state_store_poisoned"}"#.to_string(),
+                            "deny_fail_closed",
+                        );
+                    }
+                };
                 store.snapshot(
                     &state.config.workload_id,
                     &state.config.upstream_id,
@@ -1816,5 +2130,301 @@ async fn handle_kill_switch_endpoint(
             serde_json::json!({"blocked": true, "error": err.to_string()}).to_string(),
             "deny_fail_closed",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::{
+        RuleProfile, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_JSON_DEPTH, DEFAULT_SCAN_TIMEOUT_MS,
+    };
+    use http_body_util::BodyExt;
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn r1_05_idle_aged_pool_eviction_does_not_count_as_transient_recovery() {
+        let dir = tempdir().unwrap();
+        let sink = IndependentHttpSink::spawn().await.unwrap();
+        let upstream = format!("http://{}", sink.addr);
+        let scanner = ScannerEngine::new(
+            RuleProfile::GatewayStrict,
+            DEFAULT_MAX_BODY_BYTES,
+            DEFAULT_MAX_JSON_DEPTH,
+            Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
+        )
+        .unwrap();
+        let store = PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap();
+        let gw = spawn_gateway(GatewayState::new(
+            GatewayConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                upstream_base_url: upstream.clone(),
+                upstream_id: upstream,
+                require_json: true,
+                enable_stealth_and_budget: false,
+                workload_id: "r1-05-idle-agent".to_string(),
+                ..Default::default()
+            },
+            scanner,
+            CredentialBroker::new(),
+            store,
+            AntiEsrChain::new("r1-05-idle-chain").unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+        let req1 = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/v1/a", gw.addr))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"step":1}"#)))
+            .unwrap();
+        let resp1 = client.request(req1).await.unwrap();
+        assert_eq!(resp1.status().as_u16(), 200);
+        let _ = resp1.into_body().collect().await;
+        assert_eq!(gw.state.upstream_pool_len(), 1);
+
+        // Age the pooled keep-alive sender past UPSTREAM_POOL_MAX_IDLE_MS so `take_pooled_sender`
+        // evicts it for normal idle hygiene (not a socket error).
+        {
+            let mut pool = gw.state.upstream_pool.lock().unwrap();
+            let entry = pool.first_mut().expect("pooled sender");
+            entry.last_used_at =
+                Instant::now() - Duration::from_millis(UPSTREAM_POOL_MAX_IDLE_MS + 5_000);
+        }
+
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/v1/b", gw.addr))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"step":2}"#)))
+            .unwrap();
+        let resp2 = client.request(req2).await.unwrap();
+        assert_eq!(resp2.status().as_u16(), 200);
+        let _ = resp2.into_body().collect().await;
+
+        assert_eq!(
+            gw.state.telemetry.upstream_pool_evictions_total(),
+            1,
+            "idle-aged pooled socket must still increment eviction metric"
+        );
+        assert_eq!(
+            gw.state.telemetry.upstream_transient_recoveries_total(),
+            0,
+            "routine idle-aged eviction must NOT increment upstream_transient_recoveries_total"
+        );
+
+        gw.shutdown().await;
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn r2a_06_pool_eviction_and_connect_retries_share_bounded_retry_counter() {
+        let dir = tempdir().unwrap();
+        let sink = IndependentHttpSink::spawn().await.unwrap();
+        let upstream = format!("http://{}", sink.addr);
+        let scanner = ScannerEngine::new(
+            RuleProfile::GatewayStrict,
+            DEFAULT_MAX_BODY_BYTES,
+            DEFAULT_MAX_JSON_DEPTH,
+            Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
+        )
+        .unwrap();
+        let store = PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap();
+        let gw = spawn_gateway(GatewayState::new(
+            GatewayConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                upstream_base_url: upstream.clone(),
+                upstream_id: upstream,
+                require_json: true,
+                enable_stealth_and_budget: false,
+                workload_id: "r2a-06-retry-agent".to_string(),
+                tls: UpstreamTlsConfig {
+                    connect_timeout: Duration::from_millis(200),
+                    request_timeout: Duration::from_secs(2),
+                    ..UpstreamTlsConfig::default()
+                },
+                ..Default::default()
+            },
+            scanner,
+            CredentialBroker::new(),
+            store,
+            AntiEsrChain::new("r2a-06-chain").unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        // Populate 3 already-closed pooled senders (exceeding UPSTREAM_TRANSIENT_MAX_RETRIES = 2).
+        for _ in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept_task = tokio::spawn(async move {
+                let (srv, _) = listener.accept().await.unwrap();
+                drop(srv);
+            });
+            let cli = TcpStream::connect(addr).await.unwrap();
+            let io = TokioIo::new(cli);
+            let (sender, conn) = client_http1::handshake(io).await.unwrap();
+            let conn_handle = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            accept_task.await.unwrap();
+            let _ = conn_handle.await;
+            let now = Instant::now();
+            gw.state.upstream_pool.lock().unwrap().push(PooledSender {
+                sender,
+                created_at: now,
+                last_used_at: now,
+            });
+        }
+        assert_eq!(gw.state.upstream_pool_len(), 3);
+
+        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/v1/bounded", gw.addr))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"step":"bounded"}"#)))
+            .unwrap();
+        let resp = client.request(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "exhausting shared retry_attempt across 3 dead pooled sockets must fail closed with 502"
+        );
+        let _ = resp.into_body().collect().await;
+        assert_eq!(
+            gw.state.telemetry.upstream_pool_evictions_total(),
+            3,
+            "2 retries permitted (attempts 0,1) + terminal 3rd closed socket fail-closed"
+        );
+        assert_eq!(
+            sink.snapshot().len(),
+            0,
+            "must NOT open a fresh upstream connection once shared retry_attempt is exhausted"
+        );
+
+        gw.shutdown().await;
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn r2a_11_poisoned_store_and_chain_locks_fail_closed_with_500() {
+        let sink = IndependentHttpSink::spawn().await.unwrap();
+        let upstream = format!("http://{}", sink.addr);
+        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+
+        // 1. Poisoned `state.chain` must fail closed with HTTP 500 instead of panicking.
+        {
+            let dir = tempdir().unwrap();
+            let scanner = ScannerEngine::new(
+                RuleProfile::GatewayStrict,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_JSON_DEPTH,
+                Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
+            )
+            .unwrap();
+            let store = PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap();
+            let gw = spawn_gateway(GatewayState::new(
+                GatewayConfig {
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    upstream_base_url: upstream.clone(),
+                    upstream_id: upstream.clone(),
+                    require_json: true,
+                    enable_stealth_and_budget: false,
+                    workload_id: "r2a-11-chain-agent".to_string(),
+                    ..Default::default()
+                },
+                scanner,
+                CredentialBroker::new(),
+                store,
+                AntiEsrChain::new("r2a-11-chain").unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            let state_arc = gw.state.clone();
+            let _ = std::thread::spawn(move || {
+                let _g = state_arc.chain.lock().unwrap();
+                panic!("intentional poison for R2A-11 test");
+            })
+            .join();
+            assert!(gw.state.chain.lock().is_err());
+
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/poison-chain", gw.addr))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            assert!(
+                body_str.contains("audit_chain_poisoned"),
+                "expected audit_chain_poisoned body, got: {body_str}"
+            );
+            gw.shutdown().await;
+        }
+
+        // 2. Poisoned `state.store` must fail closed with HTTP 500 instead of panicking.
+        {
+            let dir = tempdir().unwrap();
+            let scanner = ScannerEngine::new(
+                RuleProfile::GatewayStrict,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_JSON_DEPTH,
+                Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
+            )
+            .unwrap();
+            let store = PersistentStateStore::open(dir.path(), BudgetPolicy::default()).unwrap();
+            let gw = spawn_gateway(GatewayState::new(
+                GatewayConfig {
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    upstream_base_url: upstream.clone(),
+                    upstream_id: upstream,
+                    require_json: true,
+                    enable_stealth_and_budget: true,
+                    workload_id: "r2a-11-store-agent".to_string(),
+                    ..Default::default()
+                },
+                scanner,
+                CredentialBroker::new(),
+                store,
+                AntiEsrChain::new("r2a-11-store").unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            let state_arc = gw.state.clone();
+            let _ = std::thread::spawn(move || {
+                let _g = state_arc.store.lock().unwrap();
+                panic!("intentional poison for R2A-11 store test");
+            })
+            .join();
+            assert!(gw.state.store.lock().is_err());
+
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/poison-store", gw.addr))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let body_str = String::from_utf8_lossy(&body);
+            assert!(
+                body_str.contains("state_store_poisoned"),
+                "expected state_store_poisoned body, got: {body_str}"
+            );
+            gw.shutdown().await;
+        }
+
+        sink.shutdown().await;
     }
 }
