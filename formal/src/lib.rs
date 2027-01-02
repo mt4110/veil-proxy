@@ -2242,55 +2242,68 @@ fn assert_slab_lru_invariants<K: Copy + Eq + Default>(
 mod direct_prod_kani_proofs {
     use super::*;
 
+    #[inline(always)]
+    fn assert_imds_host_blocked_all_schemes(imds_host: &str, allow_http_loopback: bool) {
+        assert!(is_imds_or_metadata_host(imds_host));
+        assert!(
+            validate_upstream_url_parts("https", imds_host, imds_host, allow_http_loopback)
+                .is_err()
+        );
+        assert!(
+            validate_upstream_url_parts("http", imds_host, imds_host, allow_http_loopback).is_err()
+        );
+        assert!(
+            validate_upstream_url_parts("ftp", imds_host, imds_host, allow_http_loopback).is_err()
+        );
+    }
+
     /// Direct Production Proof 14: `validate_upstream_url_parts` and `is_imds_or_metadata_host`
     /// ALWAYS reject cloud IMDS/metadata endpoints (AWS/GCP/Azure/Alibaba IPv4 `169.254.169.254`,
     /// `100.100.100.200`, IPv6 `[fd00:ec2::254]`, IPv4-mapped IPv6 `[::ffff:169.254.169.254]`,
     /// hex/octal/decimal encodings `0xa9fea9fe`, and metadata DNS names `metadata.google.internal`,
     /// `metadata.goog`, `metadata.azure.internal`) plus userinfo `@`, regardless of scheme or
     /// `allow_insecure_http_loopback`.
+    /// Note: Each concrete host/scheme literal is dispatched without merging `&str` fat pointers
+    /// into a symbolic selector so CBMC constant-folds byte loops without unwinding blowup.
     #[kani::proof]
     #[kani::unwind(32)]
     fn proof_prod_upstream_url_blocks_imds_and_userinfo() {
         let allow_http_loopback: bool = kani::any();
-        let scheme_idx: u8 = kani::any();
-        let scheme = match scheme_idx % 3 {
-            0 => "https",
-            1 => "http",
-            _ => "ftp",
-        };
-        let host_idx: u8 = kani::any();
-        kani::assume(host_idx < 8);
-        let imds_host = match host_idx {
-            0 => "169.254.169.254",
-            1 => "100.100.100.200",
-            2 => "[fd00:ec2::254]",
-            3 => "[::ffff:169.254.169.254]",
-            4 => "0xa9fea9fe",
-            5 => "metadata.google.internal",
-            6 => "metadata.goog",
-            _ => "metadata.azure.internal",
-        };
-        assert!(is_imds_or_metadata_host(imds_host));
-        assert!(
-            validate_upstream_url_parts(scheme, imds_host, imds_host, allow_http_loopback).is_err()
-        );
+        assert_imds_host_blocked_all_schemes("169.254.169.254", allow_http_loopback);
+        assert_imds_host_blocked_all_schemes("100.100.100.200", allow_http_loopback);
+        assert_imds_host_blocked_all_schemes("[fd00:ec2::254]", allow_http_loopback);
+        assert_imds_host_blocked_all_schemes("[::ffff:169.254.169.254]", allow_http_loopback);
+        assert_imds_host_blocked_all_schemes("0xa9fea9fe", allow_http_loopback);
+        assert_imds_host_blocked_all_schemes("metadata.google.internal", allow_http_loopback);
+        assert_imds_host_blocked_all_schemes("metadata.goog", allow_http_loopback);
+        assert_imds_host_blocked_all_schemes("metadata.azure.internal", allow_http_loopback);
+
         assert!(!is_imds_or_metadata_host("api.openai.com"));
         assert!(validate_upstream_url_parts(
-            scheme,
+            "https",
             "evil@127.0.0.1",
             "127.0.0.1",
             allow_http_loopback
         )
         .is_err());
-        if scheme == "ftp" {
-            assert!(validate_upstream_url_parts(
-                scheme,
-                "127.0.0.1",
-                "127.0.0.1",
-                allow_http_loopback
-            )
-            .is_err());
-        }
+        assert!(validate_upstream_url_parts(
+            "http",
+            "evil@127.0.0.1",
+            "127.0.0.1",
+            allow_http_loopback
+        )
+        .is_err());
+        assert!(validate_upstream_url_parts(
+            "ftp",
+            "evil@127.0.0.1",
+            "127.0.0.1",
+            allow_http_loopback
+        )
+        .is_err());
+        assert!(
+            validate_upstream_url_parts("ftp", "127.0.0.1", "127.0.0.1", allow_http_loopback)
+                .is_err()
+        );
     }
 
     /// Direct Production Proof 15: `check_json_nesting_depth` never panics on arbitrary byte
